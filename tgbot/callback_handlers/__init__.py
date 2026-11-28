@@ -21,6 +21,8 @@ from .tg_connection import router as tg_connection_router
 from .auto_delivery_transfer import router as auto_delivery_transfer_router
 from .chat_images import router as chat_images_router
 from .raise_packs import router as raise_packs_router
+from .product_stats import router as product_stats_router
+from .charts import router as charts_router
 
 router = Router()
 router.include_routers(
@@ -46,4 +48,6 @@ router.include_routers(
     auto_delivery_transfer_router,
     chat_images_router,
     raise_packs_router,
+    product_stats_router,
+    charts_router,
 )

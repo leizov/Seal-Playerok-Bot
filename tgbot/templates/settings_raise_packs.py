@@ -471,7 +471,8 @@ def raise_pack_first_position_text(pack: dict, error: str | None = None) -> str:
         lines += [error, ""]
     lines += [
         "Введите место в категории, ниже которого лот нужно поднимать ↓",
-        "Например, <code>10</code> — держать лоты пака в топ‑10.",
+        "Например, <code>10</code> — держать лоты пака в топ‑10. "
+        f"Место — от {raise_packs.MIN_POSITION} до {raise_packs.MAX_POSITION}.",
         "",
         f"<i>Это место станет участком «весь день» с кулдауном {raise_packs.DEFAULT_COOLDOWN_MINUTES} мин. "
         "Потом в «📅 Расписание» можно добавить участки времени со своим местом и кулдауном.</i>",
@@ -598,7 +599,8 @@ def raise_pack_segment_position_text(pack: dict, time_range: str, is_new: bool, 
         lines += [error, ""]
     lines += [
         "Введите место в категории: лот поднимается, если опустился ниже него ↓",
-        "Например, <code>10</code> — держать лоты в топ‑10.",
+        "Например, <code>10</code> — держать лоты в топ‑10. "
+        f"Место — от {raise_packs.MIN_POSITION} до {raise_packs.MAX_POSITION}.",
         "",
         "Или нажмите «🚫 Не поднимать» — тогда в это время пак ничего не поднимает.",
     ]

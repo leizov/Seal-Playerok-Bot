@@ -42,6 +42,7 @@ def _get_balance_info() -> tuple[str, str]:
 
 
 _PERIOD_TITLES = {
+    "today": "За сегодня",
     "calweek": "За неделю",
     "week": "За 7 дней",
     "month": "За месяц",
@@ -69,6 +70,10 @@ def top_item_text(top_item: dict | None) -> str:
 
 def _journal_lines(summary: dict, period: str, stats) -> str:
     lines = []
+    if period == "today":
+        # «Лучший день» за один день не имеет смысла
+        lines.append(top_item_text(summary.get("top_item")))
+        return "\n".join(lines)
     best_day = summary.get("best_day")
     label = "Лучший день месяца" if period == "month" else "Лучший день"
     if best_day:
@@ -111,7 +116,7 @@ def stats_text(period: str = "all"):
     except Exception:
         pass
 
-    if period in ("week", "calweek"):
+    if period in ("today", "week", "calweek"):
         summary = summarize_days(period_days(period))
         sales_count = summary["sales_count"]
         refund_count = summary["refund_count"]
@@ -146,7 +151,7 @@ def stats_text(period: str = "all"):
         📅 Дата первого запуска: <b>{launch_time}</b>
         🗓️ Начало текущего месяца: <b>{month_started}</b>
 
-        <b>Режим:</b> {_PERIOD_TITLES[period]}
+        <b>Режим:</b> {_PERIOD_TITLES[period]}{" (с 00:00 МСК)" if period == "today" else ""}
 
         <b>Баланс:</b>
         ┣ 💰 Всего: <b>{balance_total}</b>₽
@@ -170,7 +175,7 @@ def stats_text(period: str = "all"):
     txt += textwrap.dedent(
         """
 
-        ⚠️ Статистика обновляется только во время работы бота.
+        ⚠️ Статистика обновляется только во время работы бота. Время — московское.
         """
     )
     return txt
@@ -185,9 +190,12 @@ def stats_kb(period: str = "all"):
         )
 
     rows = [
-        [_btn("calweek"), _btn("week")],
+        [_btn("today"), _btn("calweek"), _btn("week")],
         [_btn("month"), _btn("all")],
-        # TODO(stats-charts): кнопка «📈 График» по дневному журналу.
+        [
+            InlineKeyboardButton(text="📦 По товарам", callback_data=calls.ProductStatsAction(action="list").pack()),
+            InlineKeyboardButton(text="📈 График", callback_data=calls.StatsChart(period=period).pack()),
+        ],
         [InlineKeyboardButton(text="⬅️ Назад", callback_data=calls.MenuPagination(page=1).pack())],
     ]
     return InlineKeyboardMarkup(inline_keyboard=rows)

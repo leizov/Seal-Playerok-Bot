@@ -5,6 +5,8 @@ from .modules import plugins_text, plugins_kb
 from .module_page import plugin_page_text, plugin_page_kb, plugin_page_float_text, plugin_commands_text, plugin_commands_kb
 from .profile import *
 from .stats import *
+from .product_stats import *
+from .charts_menu import *
 from .logs import *
 from .messages import *
 from .error_stats import *

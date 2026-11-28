@@ -128,3 +128,7 @@ class RaisePacksStates(StatesGroup):
     waiting_for_segment_time = State()
     waiting_for_segment_position = State()
     waiting_for_segment_cooldown = State()
+
+
+class ProductStatsStates(StatesGroup):
+    waiting_for_query = State()

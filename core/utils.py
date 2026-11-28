@@ -47,6 +47,13 @@ def restart():
         logger = getLogger("seal.restart")
         logger.info("Перезапуск бота...")
 
+        try:
+            # execv/_exit не вызывают atexit — сохраняем отложенные данные статистики по товарам
+            from plbot import product_stats
+            product_stats.flush()
+        except Exception as e:
+            logger.warning(f"Не удалось сохранить статистику по товарам перед перезапуском: {e}")
+
         bot_entry = paths.get_path("bot.py")
         python = sys.executable
         os.chdir(paths.ROOT_DIR)

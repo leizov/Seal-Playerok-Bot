@@ -50,6 +50,7 @@ TIMING_WINDOW_MINUTES = 5
 
 # ── Режим «По позиции» ──
 DAY_MINUTES = 24 * 60
+MIN_POSITION = 2                    # место 1 бессмысленно: лот поднимался бы при любом обгоне
 MAX_POSITION = 1000
 DEFAULT_COOLDOWN_MINUTES = 10
 MIN_COOLDOWN_MINUTES = 2            # меньше поставить нельзя
@@ -416,7 +417,9 @@ def _normalize_position(raw) -> int | None:
         value = int(raw)
     except (TypeError, ValueError):
         return None
-    return value if 1 <= value <= MAX_POSITION else None
+    if value == 1:
+        return MIN_POSITION
+    return value if MIN_POSITION <= value <= MAX_POSITION else None
 
 
 def _normalize_cooldown(raw) -> int:
@@ -682,8 +685,13 @@ def parse_position(text: str) -> int:
     if not value.isdigit():
         raise ValueError("❌ Введите место числом, например <code>10</code>")
     position = int(value)
-    if not 1 <= position <= MAX_POSITION:
-        raise ValueError(f"❌ Место должно быть от 1 до {MAX_POSITION}")
+    if position == 1:
+        raise ValueError(
+            "❌ Место 1 указать нельзя: лот поднимался бы каждый раз, когда кто-то оказался выше него, "
+            f"то есть почти постоянно и платно. Минимум — {MIN_POSITION}"
+        )
+    if not MIN_POSITION <= position <= MAX_POSITION:
+        raise ValueError(f"❌ Место должно быть от {MIN_POSITION} до {MAX_POSITION}")
     return position
 
 

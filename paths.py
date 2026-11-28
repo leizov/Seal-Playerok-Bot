@@ -22,6 +22,8 @@ BOT_IMAGES_DIR = os.path.join(ROOT_DIR, "bot_images")
 START_IMAGES_DIR = os.path.join(BOT_IMAGES_DIR, "start_images")
 START_BANNER_IMAGE_FILE = os.path.join(START_IMAGES_DIR, "хелуин тюлень.png")
 RANDOM_CUTE_IMAGES_DIR = os.path.join(BOT_IMAGES_DIR, "random_cute_images")
+# Шрифты для картинок (графики статистики)
+FONTS_DIR = os.path.join(BOT_IMAGES_DIR, "fonts")
 
 # Директория логов
 LOGS_DIR = os.path.join(ROOT_DIR, "logs")
@@ -54,6 +56,8 @@ PROXY_LIST_FILE = os.path.join(BOT_SETTINGS_DIR, "proxy_list.json")
 
 SALT_FILE = os.path.join(BOT_DATA_DIR, ".salt")
 STATS_FILE = os.path.join(BOT_DATA_DIR, "stats.json")
+PRODUCT_STATS_FILE = os.path.join(BOT_DATA_DIR, "product_stats.json")
+CHART_PREFS_FILE = os.path.join(BOT_DATA_DIR, "chart_prefs.json")
 DEALS_MONITOR_FILE = os.path.join(BOT_DATA_DIR, "deals_to_monitor.json")
 INITIALIZED_USERS_FILE = os.path.join(BOT_DATA_DIR, "initialized_users.json")
 AUTO_RAISE_ITEMS_TIMES_FILE = os.path.join(BOT_DATA_DIR, "auto_raise_items_times.json")

@@ -45,6 +45,7 @@ from .delivery_history import (
     STATUS_FAILED as DELIVERY_STATUS_FAILED, STATUS_OUT_OF_STOCK as DELIVERY_STATUS_OUT_OF_STOCK,
     STATUS_SENT as DELIVERY_STATUS_SENT, add_record as add_delivery_record,
 )
+from . import product_stats
 from .stats import (
     get_stats, load_stats, record_new_deal, record_raise, record_refund,
     record_review, set_stats,
@@ -153,7 +154,15 @@ class PlayerokBot:
 
         def _worker():
             item_name = getattr(getattr(deal, "item", None), "name", None)
-            record_new_deal(self._deal_amount(deal), item_name=item_name)
+            amount = self._deal_amount(deal)
+            record_new_deal(amount, item_name=item_name)
+            try:
+                product_stats.record_sale(
+                    getattr(deal, "id", None), item_name, amount,
+                    buyer=getattr(getattr(deal, "user", None), "username", None),
+                )
+            except Exception as e:
+                self.logger.error(f"Не удалось записать продажу в статистику по товарам: {e}")
 
         self._start_daemon_thread(_worker, name=f"record-new-deal-{deal_id}")
 
@@ -161,15 +170,53 @@ class PlayerokBot:
         deal_id = str(getattr(deal, "id", "unknown"))
 
         def _worker():
-            record_refund(self._deal_amount(deal))
+            amount = self._deal_amount(deal)
+            record_refund(amount)
+            try:
+                product_stats.record_refund(
+                    getattr(deal, "id", None), getattr(getattr(deal, "item", None), "name", None), amount,
+                )
+            except Exception as e:
+                self.logger.error(f"Не удалось записать возврат в статистику по товарам: {e}")
 
         self._start_daemon_thread(_worker, name=f"record-refund-{deal_id}")
 
-    def _record_review_async(self):
-        self._start_daemon_thread(record_review, name="record-review")
+    def _record_review_async(self, deal: types.ItemDeal | None = None):
+        def _worker():
+            record_review()
+            if deal is None:
+                return
+            try:
+                product_stats.record_review(
+                    getattr(deal, "id", None),
+                    getattr(getattr(deal, "item", None), "name", None),
+                    getattr(getattr(deal, "review", None), "rating", None),
+                )
+            except Exception as e:
+                self.logger.error(f"Не удалось записать оценку в статистику по товарам: {e}")
 
-    def _record_raise_async(self, amount: float):
-        self._start_daemon_thread(record_raise, args=(amount,), name="record-raise")
+        self._start_daemon_thread(_worker, name="record-review")
+
+    def _record_raise_async(self, amount: float, item_name: str | None = None):
+        def _worker():
+            record_raise(amount)
+            if not item_name:
+                return
+            try:
+                product_stats.record_raise(item_name, amount)
+            except Exception as e:
+                self.logger.error(f"Не удалось записать поднятие в статистику по товарам: {e}")
+
+        self._start_daemon_thread(_worker, name="record-raise")
+
+    def start_product_history_import(self) -> bool:
+        """Загрузка последних продаж в статистику по товарам (если ещё не загружены)."""
+        try:
+            return product_stats.start_history_import(lambda: self.account if self.is_connected else None,
+                                                      log=self.logger)
+        except Exception as e:
+            self.logger.error(f"Не удалось запустить загрузку истории продаж: {e}")
+            return False
 
     def _should_auto_complete_deal(self, deal: types.ItemDeal) -> bool:
         auto_complete_config = self.config["playerok"].get("auto_complete_deals", {})
@@ -420,6 +467,7 @@ class PlayerokBot:
             self.logger.info(f"{Fore.GREEN}✅ Подключено к Playerok ({proxy_status})")
             active_details = f"👤 @{self.account.username} — погнали работать! 🚀"
             self._notify_startup_status(active=True, details=active_details)
+            self.start_product_history_import()
             return True
         except Exception as e:
             self.logger.error(f"{Fore.LIGHTRED_EX}❌ Не удалось подключиться к Playerok: {e}")
@@ -1152,7 +1200,7 @@ class PlayerokBot:
             if new_item.status is ItemStatuses.PENDING_APPROVAL or new_item.status is ItemStatuses.APPROVED:
                 self.logger.info(f"{Fore.LIGHTWHITE_EX}«{item_name or full_item.id}» {Fore.WHITE}— {Fore.YELLOW}товар восстановлен")
                 if getattr(priority_status, "price", None) is not None:
-                    self._record_raise_async(priority_status.price)
+                    self._record_raise_async(priority_status.price, item_name or getattr(full_item, "name", None))
                 return True
 
             self.logger.error(
@@ -1304,7 +1352,7 @@ class PlayerokBot:
                 self.logger.info(f"{Fore.LIGHTWHITE_EX}«{item.name}» {Fore.WHITE}— {Fore.YELLOW}товар восстановлен")
                 # Учитываем стоимость автовосстановления (если цена статуса доступна).
                 if getattr(priority_status, "price", None) is not None:
-                    self._record_raise_async(priority_status.price)
+                    self._record_raise_async(priority_status.price, item.name)
             else:
                 self.logger.error(f"{Fore.LIGHTRED_EX}Не удалось восстановить предмет «{new_item.name}». Его статус: {Fore.WHITE}{new_item.status.name}")
         except Exception as e:
@@ -1541,7 +1589,7 @@ class PlayerokBot:
                 self.logger.info(f"{Fore.LIGHTWHITE_EX}«{full_item.name}» {Fore.WHITE}— {Fore.GREEN}товар поднят")
                 # Учитываем стоимость поднятия (если цена статуса доступна).
                 if getattr(current_priority_status, "price", None) is not None:
-                    self._record_raise_async(current_priority_status.price)
+                    self._record_raise_async(current_priority_status.price, full_item.name)
 
                 # Обновляем время последнего поднятия
                 set_last_raise_time(full_item.id)
@@ -2521,7 +2569,7 @@ class PlayerokBot:
             deal_item_price=event.deal.item.price,
         )
 
-        self._record_review_async()
+        self._record_review_async(event.deal)
 
 
     #old handler

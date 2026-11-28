@@ -1086,7 +1086,14 @@ async def handler_power_off(message: types.Message, state: FSMContext):
         
         # Даем время на отправку сообщения
         await asyncio.sleep(0.5)
-        
+
+        # os._exit не вызывает atexit — сохраняем отложенные данные статистики по товарам
+        try:
+            from plbot import product_stats
+            product_stats.flush()
+        except Exception:
+            pass
+
         # Завершаем процесс
         os._exit(0)
         
