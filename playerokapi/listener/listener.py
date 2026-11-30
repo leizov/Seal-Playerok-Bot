@@ -575,12 +575,22 @@ class EventListener:
                     for msg in reversed(new_msgs):
                         events.extend(self.parse_message_event(msg, new_chat))
 
-                    # Сохраняем ID и время для будущих проверок
+                    # Запоминаем самое новое из загруженных сообщений, а не last_message из списка чатов.
+                    # Список чатов обновляется раньше истории: оплата может уже стоять последним сообщением
+                    # чата, но ещё не прийти в get_chat_messages. Если запомнить её id, чат будет считаться
+                    # проверенным и сделка потеряется. Так чат останется «изменившимся» и будет загружаться
+                    # заново на каждом проходе, пока последнее сообщение не появится в истории.
+                    latest_loaded = msg_list.messages[0] if msg_list.messages else new_chat.last_message
                     self._set_last_message_checkpoint(
                         new_chat.id,
-                        new_chat.last_message.id,
-                        new_chat.last_message.created_at
+                        latest_loaded.id,
+                        latest_loaded.created_at
                     )
+                    if latest_loaded.id != new_chat.last_message.id:
+                        self.__logger.info(
+                            f'Чат {new_chat.id}: последнее сообщение ещё не появилось в истории — '
+                            f'проверю его на следующем проходе'
+                        )
 
                     continue
 
