@@ -119,6 +119,7 @@ def _parse_cookie_json_payload(payload: object) -> dict[str, str]:
             name = node.get("name")
             if name is not None and "value" in node:
                 _add_cookie(name, node.get("value"))
+                return
 
             for container_key in ("cookies", "cookie", "items", "data", "result"):
                 if container_key in node:
@@ -234,6 +235,9 @@ def _extract_token_for_probe(cookie_map: dict[str, str], fallback_token: str) ->
     token_from_cookie = str(cookie_map.get("token") or "").strip()
     if token_from_cookie:
         return token_from_cookie
+    refresh_from_cookie = str(cookie_map.get("refresh") or "").strip()
+    if refresh_from_cookie:
+        return refresh_from_cookie
     return str(fallback_token or "").strip()
 
 
@@ -396,20 +400,39 @@ async def _probe_playerok_credentials(
 
     token_for_probe = _extract_token_for_probe(cookie_map, fallback_token)
     if not token_for_probe:
-        return False, "В cookies не найден token, а в текущем конфиге token пустой."
+        return False, "В cookies не найден token/refresh, а в текущем конфиге token пустой."
+
+    explicit_token = str(cookie_map.get("token") or "").strip()
+    if not explicit_token and not str(cookie_map.get("refresh") or "").strip():
+        explicit_token = str(fallback_token or "").strip()
 
     def _worker() -> tuple[bool, str]:
-        account = Account(
-            token=token_for_probe,
-            cookies=cookie_header,
-            user_agent=user_agent,
-            requests_timeout=requests_timeout,
-            proxy=proxy or None,
-        ).get()
-        username = str(getattr(account, "username", "") or "").strip()
-        if username:
-            return True, f"Авторизация подтверждена: @{username}"
-        return True, "Авторизация подтверждена тестовым запросом."
+        # Изолированный экземпляр, чтобы неудачная проверка не портила живой синглтон Account
+        account = object.__new__(Account)
+        try:
+            account.__init__(
+                token=explicit_token,
+                cookies=cookie_header,
+                user_agent=user_agent,
+                requests_timeout=requests_timeout,
+                proxy=proxy or None,
+                persist_cookies=False,
+            )
+            account.get()
+            if isinstance(getattr(account, "cookies", None), dict) and account.cookies:
+                cookie_map.clear()
+                cookie_map.update(account.cookies)
+            username = str(getattr(account, "username", "") or "").strip()
+            if username:
+                return True, f"Авторизация подтверждена: @{username}"
+            return True, "Авторизация подтверждена тестовым запросом."
+        finally:
+            try:
+                curl_session = getattr(account, "_Account__curl_session", None)
+                if curl_session is not None:
+                    curl_session.close()
+            except Exception:
+                pass
 
     try:
         return await asyncio.to_thread(_worker)
@@ -536,7 +559,8 @@ async def _run_auth_probe(
         )
         return
 
-    api_cfg["cookies"] = cookie_header
+    refreshed_cookie_header = _serialize_cookie_map(cookie_map) or cookie_header
+    api_cfg["cookies"] = refreshed_cookie_header
     token_from_cookie = str(cookie_map.get("token") or "").strip()
     if token_from_cookie:
         api_cfg["token"] = token_from_cookie

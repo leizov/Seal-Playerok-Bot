@@ -8,7 +8,7 @@ from datetime import datetime
 from html import escape
 from urllib.parse import quote
 
-from threading import Thread
+from threading import Lock, Thread
 import textwrap
 import shutil
 from typing import Any, Awaitable
@@ -110,6 +110,8 @@ class PlayerokBot:
         self._event_handlers_registered = False
         self._last_antibot_prompt_ts = 0.0
         self._antibot_prompt_cooldown_seconds = 600
+        self._cookies_save_lock = Lock()
+        self._cookies_base: str | None = None
 
         if self._is_playerok_api_ready():
             self._try_connect()
@@ -121,20 +123,29 @@ class PlayerokBot:
         self.__saved_chats: dict[str, Chat] = {}
 
     @staticmethod
-    def _extract_token_from_cookie_header(cookie_header: str | None) -> str:
+    def _extract_cookie_value(cookie_header: str | None, name: str) -> str:
         raw = str(cookie_header or "").strip()
         if not raw:
             return ""
         if raw.lower().startswith("cookie:"):
             raw = raw.split(":", 1)[1].strip()
+        target = name.strip().lower()
         for part in raw.split(";"):
             chunk = part.strip()
             if not chunk or "=" not in chunk:
                 continue
             key, value = chunk.split("=", 1)
-            if key.strip().lower() == "token":
+            if key.strip().lower() == target:
                 return value.strip()
         return ""
+
+    @classmethod
+    def _extract_token_from_cookie_header(cls, cookie_header: str | None) -> str:
+        return cls._extract_cookie_value(cookie_header, "token")
+
+    @classmethod
+    def _extract_refresh_from_cookie_header(cls, cookie_header: str | None) -> str:
+        return cls._extract_cookie_value(cookie_header, "refresh")
 
     def _is_playerok_api_ready(self) -> bool:
         api_cfg = self.config.get("playerok", {}).get("api", {})
@@ -142,7 +153,8 @@ class PlayerokBot:
         user_agent = str(api_cfg.get("user_agent") or "").strip()
         token = str(api_cfg.get("token") or "").strip()
         cookie_token = self._extract_token_from_cookie_header(cookies)
-        return bool(cookies and user_agent and (token or cookie_token))
+        cookie_refresh = self._extract_refresh_from_cookie_header(cookies)
+        return bool(cookies and user_agent and (token or cookie_token or cookie_refresh))
 
     def _start_daemon_thread(self, target, args: tuple = (), name: str | None = None):
         thread = Thread(target=target, args=args, daemon=True, name=name)
@@ -373,7 +385,57 @@ class PlayerokBot:
             return True, "Cloudflare"
         return False, ""
 
-    def _prompt_cookie_recovery(self, vendor_title: str) -> None:
+    def _on_playerok_cookies_update(self, cookies: dict[str, str]) -> None:
+        # Playerok продлил сессию и выдал новые токены — сохраняем в config без лишнего reconnect
+        try:
+            account_obj = self.account
+            if account_obj is not None and hasattr(account_obj, "_serialize_cookie_map"):
+                str_cookies = account_obj._serialize_cookie_map(cookies)
+            else:
+                str_cookies = "; ".join(f"{k}={v}" for k, v in cookies.items() if str(k).strip())
+            if not str_cookies:
+                return
+
+            with self._cookies_save_lock:
+                config = sett.get("config") or {}
+                api_cfg = config.setdefault("playerok", {}).setdefault("api", {})
+                current = str(api_cfg.get("cookies") or "")
+                if current != str_cookies and self._cookies_base is not None and current != self._cookies_base:
+                    # пока бот работал, куки поменяли вручную в Telegram — старые поверх не пишем
+                    return
+                self._cookies_base = str_cookies
+
+                changed = False
+                if current != str_cookies:
+                    api_cfg["cookies"] = str_cookies
+                    changed = True
+
+                token_value = str(cookies.get("token") or "").strip()
+                if token_value and str(api_cfg.get("token") or "") != token_value:
+                    api_cfg["token"] = token_value
+                    changed = True
+
+                if not changed:
+                    return
+
+                if isinstance(self.config, dict):
+                    local_api = self.config.setdefault("playerok", {}).setdefault("api", {})
+                    local_api["cookies"] = str_cookies
+                    if token_value:
+                        local_api["token"] = token_value
+
+                sett.set("config", config)
+        except Exception as e:
+            self.logger.debug(f"Не удалось сохранить обновлённые cookies Playerok: {e}")
+
+    def _on_playerok_session_ended(self) -> None:
+        self.logger.warning(
+            f"{Fore.LIGHTRED_EX}⚠️ Сессия Playerok завершилась (Playerok отказал в продлении). "
+            f"Нужны свежие cookies."
+        )
+        self._prompt_cookie_recovery(vendor_title="", reason="session_ended")
+
+    def _prompt_cookie_recovery(self, vendor_title: str, reason: str = "antibot") -> None:
         if not self._is_playerok_api_ready():
             return
 
@@ -415,15 +477,24 @@ class PlayerokBot:
         )
 
         details = "🍪 Нужны свежие cookies — обнови, и переподключусь."
-        notify_text = (
-            f"⚠️ Обнаружена защита {vendor_title} при подключении к Playerok.\n\n"
-            "Нужно обновить cookies аккаунта через Telegram и повторить подключение."
-        )
+        if reason == "session_ended":
+            title = "⚠️ Сессия Playerok закончилась"
+            notify_text = (
+                "🍪 Playerok больше не принимает текущие cookies бота "
+                "(скорее всего, из аккаунта вышли на сайте).\n\n"
+                "Отправьте свежие cookies через Telegram — бот переподключится автоматически."
+            )
+        else:
+            title = "⚠️ Требуется обновление cookies"
+            notify_text = (
+                f"⚠️ Обнаружена защита {vendor_title} при подключении к Playerok.\n\n"
+                "Нужно обновить cookies аккаунта через Telegram и повторить подключение."
+            )
 
         self._notify_startup_status(active=False, details=details)
         self._schedule_telegram_coroutine(
             tg_bot.log_event(
-                text=log_text(title="⚠️ Требуется обновление cookies", text=notify_text),
+                text=log_text(title=title, text=notify_text),
                 kb=recovery_kb,
             )
         )
@@ -444,12 +515,17 @@ class PlayerokBot:
             if not token_value:
                 token_value = self._extract_token_from_cookie_header(cookies_value)
 
+            with self._cookies_save_lock:
+                self._cookies_base = cookies_value
+
             self.account = Account(
                 token=token_value,
                 cookies=cookies_value,
                 user_agent=api_cfg["user_agent"],
                 requests_timeout=api_cfg["requests_timeout"],
                 proxy=api_cfg["proxy"] or None,
+                on_cookies_update=self._on_playerok_cookies_update,
+                on_session_ended=self._on_playerok_session_ended,
             ).get()
             self.playerok_account = self.account
             self.is_connected = True
@@ -477,7 +553,9 @@ class PlayerokBot:
             self.playerok_account = None
             is_antibot_error, vendor_title = self._detect_antibot_connect_error(e)
             if is_antibot_error:
-                self._prompt_cookie_recovery(vendor_title)
+                self._prompt_cookie_recovery(vendor_title, reason="antibot")
+            elif isinstance(e, plapi_exceptions.UnauthorizedError):
+                self._prompt_cookie_recovery("", reason="session_ended")
             return False
 
     def get_chat_by_id(self, chat_id: str) -> Chat:
@@ -1792,6 +1870,7 @@ class PlayerokBot:
 
         def refresh_loop():
             last_token = self.config["playerok"]["api"]["token"]
+            last_cookies = self.config["playerok"]["api"].get("cookies", "")
             last_proxy = self.config["playerok"]["api"]["proxy"]
             last_ua = self.config["playerok"]["api"]["user_agent"]
             last_incident_active = None
@@ -1873,11 +1952,29 @@ class PlayerokBot:
                     if new_config and new_config != self.config:
                         self.config = new_config
 
-                        token_changed = self.config["playerok"]["api"]["token"] != last_token
-                        proxy_changed = self.config["playerok"]["api"]["proxy"] != last_proxy
-                        ua_changed = self.config["playerok"]["api"]["user_agent"] != last_ua
+                        api_cfg = self.config["playerok"]["api"]
+                        current_token = api_cfg.get("token", "")
+                        current_cookies = api_cfg.get("cookies", "")
+                        current_proxy = api_cfg.get("proxy", "")
+                        current_ua = api_cfg.get("user_agent", "")
 
-                        if token_changed or proxy_changed or ua_changed:
+                        with self._cookies_save_lock:
+                            self_saved_cookies = self._cookies_base
+
+                        is_self_cookie_refresh = (
+                            self_saved_cookies is not None
+                            and current_cookies == self_saved_cookies
+                        )
+                        if is_self_cookie_refresh:
+                            last_cookies = current_cookies
+                            last_token = current_token
+
+                        token_changed = current_token != last_token
+                        cookies_changed = current_cookies != last_cookies
+                        proxy_changed = current_proxy != last_proxy
+                        ua_changed = current_ua != last_ua
+
+                        if token_changed or cookies_changed or proxy_changed or ua_changed:
                             self.logger.info(f"{Fore.CYAN}🔄 Обнаружены изменения настроек, переподключаемся...")
 
                             success, msg = self.reconnect()
@@ -1898,9 +1995,11 @@ class PlayerokBot:
                             except Exception as e:
                                 self.logger.error(f"Ошибка отправки уведомления: {e}")
 
-                            last_token = self.config["playerok"]["api"]["token"]
-                            last_proxy = self.config["playerok"]["api"]["proxy"]
-                            last_ua = self.config["playerok"]["api"]["user_agent"]
+                            refreshed_api = self.config["playerok"]["api"]
+                            last_token = refreshed_api.get("token", "")
+                            last_cookies = refreshed_api.get("cookies", "")
+                            last_proxy = refreshed_api.get("proxy", "")
+                            last_ua = refreshed_api.get("user_agent", "")
 
                     if sett.get("messages") != self.messages:
                         self.messages = sett.get("messages")
@@ -1962,7 +2061,12 @@ class PlayerokBot:
         def refresh_account_loop():
             while True:
                 time.sleep(900)
-                self.refresh_account()
+                try:
+                    self.refresh_account()
+                except plapi_exceptions.UnauthorizedError:
+                    self._on_playerok_session_ended()
+                except Exception as e:
+                    self.logger.warning(f"Не удалось обновить данные аккаунта: {e}")
 
         def check_banned_loop():
             while True:

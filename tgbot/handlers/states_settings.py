@@ -126,6 +126,7 @@ def _parse_cookie_json_payload(payload: object) -> dict[str, str]:
             name = node.get("name")
             if name is not None and "value" in node:
                 _add_cookie(name, node.get("value"))
+                return
 
             for container_key in ("cookies", "cookie", "items", "data", "result"):
                 if container_key in node:
@@ -247,11 +248,15 @@ async def _handle_waiting_for_token_input(message: types.Message, state: FSMCont
         if not probe_ok:
             raise Exception(_build_probe_error_text(probe_msg))
 
-        api_cfg["cookies"] = cookie_header
+        refreshed_cookie_header = _serialize_cookie_map(cookie_map) or cookie_header
+        api_cfg["cookies"] = refreshed_cookie_header
         token_from_cookie = str(cookie_map.get("token") or "").strip()
+        refresh_from_cookie = str(cookie_map.get("refresh") or "").strip()
         token_hint = "🔐 Токен взят из cookies и синхронизирован."
         if token_from_cookie:
             api_cfg["token"] = token_from_cookie
+        elif refresh_from_cookie:
+            token_hint = "🔄 Найден refresh-токен — сессия будет продлеваться автоматически."
         else:
             token_hint = "ℹ️ В cookies не найден token, оставил текущее значение token из конфига."
 
