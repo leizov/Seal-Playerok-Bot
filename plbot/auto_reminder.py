@@ -208,7 +208,7 @@ def _format_reminder_text(message_template: str, deal_id: str, deal_data: dict) 
 
 
 async def check_auto_reminders_task(
-    account: Account,
+    account: Account | Callable[[], Account | None] | None,
     send_message_callback,
     get_config_callback: Callable[[], dict] | None = None,
 ) -> None:
@@ -227,6 +227,11 @@ async def check_auto_reminders_task(
                 await asyncio.sleep(60)
                 continue
 
+            current_account = account() if callable(account) else account
+            if current_account is None:
+                await asyncio.sleep(30)
+                continue
+
             deals = load_deals()
             if not deals:
                 await asyncio.sleep(CHECK_INTERVAL_SECONDS)
@@ -243,7 +248,11 @@ async def check_auto_reminders_task(
                         changed = True
                         continue
 
-                    deal = account.get_deal(deal_id)
+                    current_account = account() if callable(account) else account
+                    if current_account is None:
+                        break
+
+                    deal = current_account.get_deal(deal_id)
                     deal_status = getattr(deal, "status", None)
 
                     if deal_status != ItemDealStatuses.SENT:
@@ -315,3 +324,4 @@ async def check_auto_reminders_task(
         except Exception as e:
             logger.error(f"Критическая ошибка цикла авто-напоминаний: {e}", exc_info=True)
             await asyncio.sleep(60)
+

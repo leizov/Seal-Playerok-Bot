@@ -141,15 +141,19 @@ async def throw_float_message(state: FSMContext, message: Message, text: str,
                 )
 
             if accent_message_id is not None and not new_mess_cond:
-                try:
-                    if (
-                        message_from_user_id is not None
-                        and message_from_user_id != bot.id
-                        and delete_user_message
-                        and target_chat_id is not None
-                        and current_message_id is not None
-                    ):
+                if (
+                    message_from_user_id is not None
+                    and message_from_user_id != bot.id
+                    and delete_user_message
+                    and target_chat_id is not None
+                    and current_message_id is not None
+                ):
+                    try:
                         await bot.delete_message(target_chat_id, current_message_id)
+                    except TelegramAPIError:
+                        # Сообщение пользователя могло быть уже удалено на предыдущем шаге (например, при пошаговом вводе cookies)
+                        pass
+                try:
                     mess = await bot.edit_message_text(
                         text=text,
                         reply_markup=reply_markup, 
@@ -158,26 +162,36 @@ async def throw_float_message(state: FSMContext, message: Message, text: str,
                         parse_mode="HTML"
                     )
                 except TelegramAPIError as e:
-                    if "message to edit not found" in e.message.lower():
+                    err_msg = (getattr(e, "message", None) or str(e)).lower()
+                    if (
+                        "message to edit not found" in err_msg
+                        or "message can't be edited" in err_msg
+                        or "there is no text in the message to edit" in err_msg
+                    ):
                         accent_message_id = None
-                    elif "message is not modified" in e.message.lower():
+                    elif "message is not modified" in err_msg:
                         if callback:
-                            await bot.answer_callback_query(
-                                callback_query_id=callback.id,
-                                show_alert=False,
-                                cache_time=0
-                            )
-                        pass
-                    elif "query is too old" in e.message.lower():
+                            try:
+                                await bot.answer_callback_query(
+                                    callback_query_id=callback.id,
+                                    show_alert=False,
+                                    cache_time=0
+                                )
+                            except TelegramAPIError:
+                                pass
+                    elif "query is too old" in err_msg:
                         return
                     else:
                         raise e
         if callback:
-            await bot.answer_callback_query(
-                callback_query_id=callback.id, 
-                show_alert=False, 
-                cache_time=0
-            )
+            try:
+                await bot.answer_callback_query(
+                    callback_query_id=callback.id, 
+                    show_alert=False, 
+                    cache_time=0
+                )
+            except TelegramAPIError:
+                pass
         if (accent_message_id is None or new_mess_cond or send) and target_chat_id is not None:
             mess = await bot.send_message(
                 chat_id=target_chat_id, 
@@ -202,14 +216,15 @@ async def throw_float_message(state: FSMContext, message: Message, text: str,
                     text=templ.error_text(e),
                     parse_mode="HTML"
                 )
-        except Exception as e:
-            if bot is not None and target_chat_id is not None:
+        except Exception as e2:
+            if "message is not modified" not in str(e2).lower() and bot is not None and target_chat_id is not None:
                 mess = await bot.send_message(
                     chat_id=target_chat_id,
                     reply_markup=templ.destroy_kb(),
-                    text=templ.error_text(e),
+                    text=templ.error_text(e2),
                     parse_mode="HTML"
                 )
     finally:
         if mess: await state.update_data(accent_message_id=mess.message_id)
     return mess
+

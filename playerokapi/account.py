@@ -44,8 +44,8 @@ _PRE_SEND_CURL_CODES = {5, 6, 7, 97}
 
 AUTH_COOKIES = ("token", "access", "refresh")
 REFRESH_URL = "https://sapi.playerok.com/auth/v1/auth/refresh"
-REFRESH_AHEAD = 60  # продлеваем сессию заранее, как браузер — за минуту до истечения access
-REFRESH_COOLDOWN = 30
+REFRESH_AHEAD = 90  # продлеваем сессию заранее — за 1.5 минуты до истечения access (живёт 15 мин)
+REFRESH_COOLDOWN = 10
 REFRESH_MIN_INTERVAL = 15  # только что продлили, а Playerok всё равно не пускает — дело не в токене
 SESSION_ENDED_BLOCK = 600
 DEFAULT_USER_AGENT = (
@@ -725,8 +725,6 @@ class Account:
         return not errors and isinstance(result, dict) and "viewer" in result and result["viewer"] is None
 
     def _post_refresh(self, refresh: str) -> CurlResponse:
-        if not hasattr(self, "_Account__curl_session") or self.__curl_session is None:
-            self._refresh_clients()
         cookie_map = self._normalize_cookie_map(getattr(self, "cookies", None))
         cookie_map["refresh"] = refresh
         headers = {
@@ -740,9 +738,38 @@ class Account:
             "sec-fetch-site": "same-site",
             "user-agent": self.user_agent or DEFAULT_USER_AGENT,
         }
-        r = self.__curl_session.post(REFRESH_URL, headers=headers, timeout=self.requests_timeout)
-        self._drop_jar_auth_cookies()
-        return r
+        verify_path = getattr(self, "_runtime_cert_path", None)
+        if verify_path and not self._is_usable_cert(verify_path):
+            verify_path = None
+
+        last_error: Exception | None = None
+        last_response: CurlResponse | None = None
+        # На sapi.playerok.com ходим раз в ~14 мин — отдельная свежая сессия исключает зависание на протухшем keep-alive сокете
+        for attempt in range(1, 4):
+            refresh_session = self._create_curl_session(verify_path=verify_path)
+            try:
+                r = refresh_session.post(
+                    REFRESH_URL,
+                    headers=headers,
+                    timeout=self.requests_timeout,
+                )
+                last_response = r
+                if r.status_code not in (429, 500, 502, 503, 504) or attempt >= 3:
+                    return r
+            except Exception as exc:
+                last_error = exc
+                if attempt >= 3:
+                    raise
+            finally:
+                try:
+                    refresh_session.close()
+                except Exception:
+                    pass
+            time.sleep(float(attempt))
+
+        if last_response is not None:
+            return last_response
+        raise last_error
 
     def refresh_session(self, generation: int | None = None) -> str:
         """
@@ -767,7 +794,9 @@ class Account:
                     time.sleep(1)  # прежде чем решить, что из аккаунта вышли, переспрашиваем — вдруг сбой
                     r = self._post_refresh(refresh)
             except Exception as e:
-                self.__logger.debug(f"Не удалось продлить сессию: {str(e).strip() or traceback.format_exc()}")
+                self.__logger.warning(
+                    f"⚠️ Не удалось продлить сессию Playerok (сетевой сбой): {str(e).strip() or type(e).__name__}"
+                )
                 self._refresh_retry_at = time.time() + REFRESH_COOLDOWN
                 return "failed"
 
@@ -780,6 +809,7 @@ class Account:
                     self._cookies_version += 1
                 self._absorb_auth_cookies(r)
                 self._refresh_blocked_until = 0.0
+                self._refresh_retry_at = 0.0
                 self._refreshed_at = time.time()
                 self._auth_generation += 1
                 try:
@@ -794,7 +824,7 @@ class Account:
                 self.__logger.info("🔄 Сессия Playerok успешно продлена")
                 status = "refreshed"
             elif r.status_code != 401:
-                self.__logger.debug(f"Не удалось продлить сессию: код ответа {r.status_code}")
+                self.__logger.warning(f"⚠️ Не удалось продлить сессию Playerok: код ответа {r.status_code}")
                 self._refresh_retry_at = time.time() + REFRESH_COOLDOWN
                 return "failed"
             elif r.headers.get("X-Auth-Refresh") == "skip":
@@ -4114,3 +4144,4 @@ class Account:
             except Exception as e:
                 self.__logger.error(f"Ошибка при пометке чата как прочитанного: {e}")
                 return False
+

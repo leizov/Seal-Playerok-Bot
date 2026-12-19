@@ -450,10 +450,29 @@ def _build_probe_error_text(reason: str) -> str:
     )
 
 
+_AUTH_FLOW_KEYS = (
+    "auth_mode",
+    "auth_cookie_header",
+    "auth_user_agent",
+    "auth_prefer_random_ua",
+    "auth_proxy_input",
+)
+
+
+async def _reset_auth_flow_data(state: FSMContext, auth_mode: str | None = None) -> None:
+    """Сбрасывает поля мастера авторизации, не затирая accent_message_id плавающего меню."""
+    data = dict(await state.get_data() or {})
+    for key in _AUTH_FLOW_KEYS:
+        data.pop(key, None)
+    if auth_mode is not None:
+        data["auth_mode"] = auth_mode
+    await state.set_data(data)
+
+
 async def _start_playerok_onboarding(message: types.Message, state: FSMContext) -> None:
     _set_recovery_dialog_active(message.from_user.id, True)
     await state.set_state(states.SystemStates.waiting_for_playerok_auth_cookies)
-    await state.set_data({"auth_mode": "onboarding"})
+    await _reset_auth_flow_data(state, auth_mode="onboarding")
     await throw_float_message(
         state=state,
         message=message,
@@ -498,7 +517,7 @@ async def _run_auth_probe(
     cookie_header = str(data.get("auth_cookie_header") or "").strip()
     if not cookie_header:
         await state.set_state(states.SystemStates.waiting_for_playerok_auth_cookies)
-        await state.set_data({"auth_mode": mode})
+        await _reset_auth_flow_data(state, auth_mode=mode)
         await throw_float_message(
             state=state,
             message=message,
@@ -546,7 +565,7 @@ async def _run_auth_probe(
     )
     if not probe_ok:
         await state.set_state(states.SystemStates.waiting_for_playerok_auth_cookies)
-        await state.set_data({"auth_mode": mode})
+        await _reset_auth_flow_data(state, auth_mode=mode)
         await throw_float_message(
             state=state,
             message=message,
@@ -556,6 +575,7 @@ async def _run_auth_probe(
                 f"{_auth_cookies_instruction_text(mode)}"
             ),
             reply_markup=_auth_cookie_input_kb(),
+            delete_user_message=False,
         )
         return
 
@@ -579,11 +599,13 @@ async def _finalize_auth(
 ) -> None:
     if mode == "recovery":
         await state.set_state(None)
+        await _reset_auth_flow_data(state)
         await throw_float_message(
             state=state,
             message=message,
             text="✅ Cookies валидны. Выполняю переподключение...",
             reply_markup=templ.destroy_kb(),
+            delete_user_message=False,
         )
         success, reconnect_message = await _attempt_playerok_reconnect()
         if success:
@@ -594,11 +616,12 @@ async def _finalize_auth(
                 message=message,
                 text=templ.menu_text(),
                 reply_markup=templ.menu_kb(page=0),
+                delete_user_message=False,
             )
             return
 
         await state.set_state(states.SystemStates.waiting_for_playerok_auth_cookies)
-        await state.set_data({"auth_mode": "recovery"})
+        await _reset_auth_flow_data(state, auth_mode="recovery")
         await throw_float_message(
             state=state,
             message=message,
@@ -608,16 +631,18 @@ async def _finalize_auth(
                 f"{_auth_cookies_instruction_text('recovery')}"
             ),
             reply_markup=_auth_cookie_input_kb(),
+            delete_user_message=False,
         )
         return
 
     await state.set_state(None)
-    await state.set_data({})
+    await _reset_auth_flow_data(state)
     await throw_float_message(
         state=state,
         message=message,
         text="⏳ Проверяю авторизацию в Playerok с новыми параметрами...",
         reply_markup=templ.destroy_kb(),
+        delete_user_message=False,
     )
 
     success, reconnect_message = await _attempt_playerok_reconnect()
@@ -629,6 +654,7 @@ async def _finalize_auth(
             message=message,
             text=templ.menu_text(),
             reply_markup=templ.menu_kb(page=0),
+            delete_user_message=False,
         )
         return
 
@@ -642,6 +668,7 @@ async def _finalize_auth(
         message=message,
         text=fail_text,
         reply_markup=_recovery_start_kb(),
+        delete_user_message=False,
     )
 
 
@@ -770,7 +797,11 @@ async def callback_auth_cancel(callback: types.CallbackQuery, state: FSMContext)
     data = await state.get_data()
     mode = _auth_mode(data)
     # На вводе прокси возвращаем пользователя к выбору прокси (меню с кнопками)
-    if current_state == states.SystemStates.waiting_for_playerok_auth_proxy.state:
+    if (
+        current_state == states.SystemStates.waiting_for_playerok_auth_proxy.state
+        and bool(data.get("auth_proxy_input"))
+    ):
+        await state.update_data(auth_proxy_input=False)
         await state.set_state(states.SystemStates.waiting_for_playerok_auth_proxy)
         _set_recovery_dialog_active(callback.from_user.id, True)
         await throw_float_message(
@@ -782,11 +813,7 @@ async def callback_auth_cancel(callback: types.CallbackQuery, state: FSMContext)
         )
         return
 
-    ua_choice_states = {
-        states.SystemStates.waiting_for_playerok_auth_choose_user_agent.state,
-        states.SystemStates.waiting_for_playerok_auth_user_agent.state,
-    }
-    if current_state in ua_choice_states:
+    if current_state == states.SystemStates.waiting_for_playerok_auth_user_agent.state:
         await state.set_state(states.SystemStates.waiting_for_playerok_auth_choose_user_agent)
         _set_recovery_dialog_active(callback.from_user.id, True)
         await throw_float_message(
@@ -799,7 +826,7 @@ async def callback_auth_cancel(callback: types.CallbackQuery, state: FSMContext)
         return
 
     await state.set_state(None)
-    await state.set_data({})
+    await _reset_auth_flow_data(state)
     _set_recovery_dialog_active(callback.from_user.id, False)
     await throw_float_message(
         state=state,
@@ -813,7 +840,7 @@ async def callback_auth_cancel(callback: types.CallbackQuery, state: FSMContext)
 @router.callback_query(F.data.in_(_AUTH_SETUP_LATER_CBS))
 async def callback_auth_setup_later(callback: types.CallbackQuery, state: FSMContext):
     await state.set_state(None)
-    await state.set_data({})
+    await _reset_auth_flow_data(state)
     _set_recovery_dialog_active(callback.from_user.id, False)
     await throw_float_message(
         state=state,
@@ -827,7 +854,7 @@ async def callback_auth_setup_later(callback: types.CallbackQuery, state: FSMCon
 @router.callback_query(F.data == RECOVERY_OPEN_CB)
 async def callback_recovery_open(callback: types.CallbackQuery, state: FSMContext):
     await state.set_state(states.SystemStates.waiting_for_playerok_auth_cookies)
-    await state.set_data({"auth_mode": "recovery"})
+    await _reset_auth_flow_data(state, auth_mode="recovery")
     _set_recovery_dialog_active(callback.from_user.id, True)
     await throw_float_message(
         state=state,
@@ -923,6 +950,7 @@ async def handler_auth_user_agent(message: types.Message, state: FSMContext):
     F.data == AUTH_ENTER_PROXY_CB,
 )
 async def callback_auth_enter_proxy(callback: types.CallbackQuery, state: FSMContext):
+    await state.update_data(auth_proxy_input=True)
     await throw_float_message(
         state=state,
         message=callback.message,

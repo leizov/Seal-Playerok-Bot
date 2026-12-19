@@ -762,7 +762,7 @@ class PlayerokBot:
 
         async def auto_reminder_loop():
             await check_auto_reminders_task(
-                account=self.account,
+                account=lambda: self.account if self.is_connected else None,
                 send_message_callback=self.send_message,
                 get_config_callback=lambda: self.config
             )
@@ -2064,7 +2064,19 @@ class PlayerokBot:
                 try:
                     self.refresh_account()
                 except plapi_exceptions.UnauthorizedError:
-                    self._on_playerok_session_ended()
+                    acc = self.account
+                    has_active_refresh = (
+                        acc is not None
+                        and bool(acc._refresh_token())
+                        and getattr(acc, "_refresh_blocked_until", 0.0) != float("inf")
+                    )
+                    if not has_active_refresh:
+                        self._on_playerok_session_ended()
+                    else:
+                        self.logger.warning(
+                            "⚠️ Не удалось обновить данные аккаунта (временная ошибка авторизации — "
+                            "ждём автоматического продления сессии)"
+                        )
                 except Exception as e:
                     self.logger.warning(f"Не удалось обновить данные аккаунта: {e}")
 
@@ -2789,3 +2801,4 @@ class PlayerokBot:
                 self.logger.info(f"{SUCCESS_COLOR}✅ Слушатель событий запущен.")
         else:
             self.logger.info("ℹ️ Слушатель не запущен: Playerok пока не активирован.")
+
