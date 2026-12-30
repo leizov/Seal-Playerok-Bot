@@ -838,5 +838,173 @@ class TestChartsFourMetricsAndLayout(unittest.TestCase):
         self.assertIn("Чистыми: 1 871 ₽", totals_without_count)
 
 
+class TestPluginZipUploadAndExport(unittest.TestCase):
+    @staticmethod
+    def _make_zip_bytes(entries: dict[str, bytes | str], symlink_name: str | None = None) -> bytes:
+        import io
+        import zipfile
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for name, content in entries.items():
+                data = content.encode("utf-8") if isinstance(content, str) else content
+                zf.writestr(name, data)
+            if symlink_name:
+                info = zipfile.ZipInfo(symlink_name)
+                info.external_attr = (0o120777 << 16)
+                zf.writestr(info, "/etc/passwd")
+        return buf.getvalue()
+
+    def test_export_roundtrip_update_flat_nested_and_single_file_zips(self):
+        from pathlib import Path
+        from core.plugins import install_plugin_zip
+        from tgbot.callback_handlers.plugin_management import _cleanup_temp_dir, _prepare_plugin_artifact
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            # 1. Экспорт плагина-папки -> загрузка этого же .zip в другого бота (round-trip)
+            src_plugins = tmp_path / "bot1_plugins"
+            src_dir = src_plugins / "cool_plugin"
+            (src_dir / "__pycache__").mkdir(parents=True)
+            (src_dir / "__init__.py").write_text("NAME = 'Cool'\n", encoding="utf-8")
+            (src_dir / "helper.py").write_text("X = 1\n", encoding="utf-8")
+            (src_dir / "__pycache__" / "helper.cpython-312.pyc").write_bytes(b"\x00\x01")
+
+            artifact_path, artifact_name, export_tmp = _prepare_plugin_artifact(src_dir)
+            try:
+                self.assertEqual(artifact_name, "cool_plugin.zip")
+                zip_bytes = artifact_path.read_bytes()
+            finally:
+                _cleanup_temp_dir(export_tmp)
+
+            dst_plugins = tmp_path / "bot2_plugins"
+            res = install_plugin_zip(zip_bytes, artifact_name, dst_plugins)
+            self.assertEqual(res["kind"], "folder")
+            self.assertEqual(res["name"], "cool_plugin")
+            self.assertFalse(res["replaced"])
+            self.assertTrue((dst_plugins / "cool_plugin" / "__init__.py").is_file())
+            self.assertTrue((dst_plugins / "cool_plugin" / "helper.py").is_file())
+            # __pycache__ не должен попасть в экспорт/установку, и .zip не остаётся в plugins/
+            self.assertFalse((dst_plugins / "cool_plugin" / "__pycache__").exists())
+            self.assertFalse((dst_plugins / "cool_plugin.zip").exists())
+
+            # 2. Повторная загрузка обновлённой версии атомарно заменяет старую папку
+            (dst_plugins / "cool_plugin" / "stale_old.py").write_text("OLD = True\n", encoding="utf-8")
+            updated_zip = self._make_zip_bytes({
+                "cool_plugin/__init__.py": "NAME = 'Cool v2'\n",
+                "cool_plugin/new_mod.py": "Y = 2\n",
+            })
+            res_upd = install_plugin_zip(updated_zip, "cool_plugin.zip", dst_plugins)
+            self.assertTrue(res_upd["replaced"])
+            self.assertFalse((dst_plugins / "cool_plugin" / "stale_old.py").exists())
+            self.assertTrue((dst_plugins / "cool_plugin" / "new_mod.py").is_file())
+            self.assertIn("v2", (dst_plugins / "cool_plugin" / "__init__.py").read_text(encoding="utf-8"))
+
+            # 3. Плоский ZIP (__init__.py прямо в корне) — имя берётся из имени архива с нормализацией
+            flat_zip = self._make_zip_bytes({
+                "__init__.py": "NAME = 'Flat'\n",
+                "sub/mod.py": "Z = 3\n",
+                "__MACOSX/._init": "junk",
+                ".DS_Store": "junk",
+            })
+            res_flat = install_plugin_zip(flat_zip, "my-flat plugin.zip", dst_plugins)
+            self.assertEqual(res_flat["kind"], "folder")
+            self.assertEqual(res_flat["name"], "my_flat_plugin")
+            self.assertTrue((dst_plugins / "my_flat_plugin" / "__init__.py").is_file())
+            self.assertTrue((dst_plugins / "my_flat_plugin" / "sub" / "mod.py").is_file())
+
+            # 4. Двойная обёртка (например, архив с GitHub: repo-main/nested_plug/__init__.py)
+            nested_zip = self._make_zip_bytes({
+                "repo-main/nested_plug/__init__.py": "NAME = 'Nested'\n",
+                "repo-main/nested_plug/core.py": "A = 1\n",
+                "repo-main/README.md": "readme",
+            })
+            res_nested = install_plugin_zip(nested_zip, "repo-main.zip", dst_plugins)
+            self.assertEqual(res_nested["kind"], "folder")
+            self.assertEqual(res_nested["name"], "nested_plug")
+            self.assertTrue((dst_plugins / "nested_plug" / "__init__.py").is_file())
+
+            # 5. Одиночный .py файл внутри .zip
+            single_zip = self._make_zip_bytes({"solo_plugin.py": "NAME = 'Solo'\n"})
+            res_single = install_plugin_zip(single_zip, "solo_plugin.zip", dst_plugins)
+            self.assertEqual(res_single["kind"], "file")
+            self.assertEqual(res_single["name"], "solo_plugin.py")
+            self.assertTrue((dst_plugins / "solo_plugin.py").is_file())
+
+    def test_zip_security_and_telegram_upload_handler(self):
+        import asyncio
+        from pathlib import Path
+        from core.plugins import install_plugin_zip
+        from tgbot.handlers import states_plugins as sp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dst_plugins = Path(tmp) / "plugins"
+
+            # Невалидный ZIP
+            with self.assertRaises(ValueError):
+                install_plugin_zip(b"not a zip", "broken.zip", dst_plugins)
+
+            # Zip-slip (../ и абсолютный путь)
+            with self.assertRaises(ValueError):
+                install_plugin_zip(self._make_zip_bytes({"../evil.py": "x"}), "evil.zip", dst_plugins)
+            with self.assertRaises(ValueError):
+                install_plugin_zip(self._make_zip_bytes({"/etc/evil.py": "x"}), "evil2.zip", dst_plugins)
+
+            # Симлинк внутри ZIP
+            with self.assertRaises(ValueError):
+                install_plugin_zip(
+                    self._make_zip_bytes({"p/__init__.py": "x"}, symlink_name="p/link"),
+                    "sym.zip",
+                    dst_plugins,
+                )
+
+            # ZIP без __init__.py и без одиночного плагина
+            with self.assertRaises(ValueError):
+                install_plugin_zip(self._make_zip_bytes({"notes.txt": "hello"}), "notes.zip", dst_plugins)
+
+            # E2E через Telegram-хендлер handler_waiting_for_plugin_file
+            valid_zip = self._make_zip_bytes({
+                "tg_plug/__init__.py": "NAME = 'TG Plug'\n",
+                "tg_plug/worker.py": "OK = True\n",
+            })
+            fake_msg = MagicMock()
+            fake_msg.document = pytypes.SimpleNamespace(file_id="f1", file_name="tg_plug.zip")
+
+            async def _get_file(_fid):
+                return pytypes.SimpleNamespace(file_path="remote/tg_plug.zip")
+
+            async def _download_file(_fp):
+                return valid_zip
+
+            fake_msg.bot.get_file = _get_file
+            fake_msg.bot.download_file = _download_file
+
+            fake_state = MagicMock()
+            captured = {"state": "initial", "texts": []}
+
+            async def _get_data():
+                return {"last_page": 0}
+
+            async def _set_state(st):
+                captured["state"] = st
+
+            async def _throw(**kwargs):
+                captured["texts"].append(kwargs.get("text", ""))
+                return fake_msg
+
+            fake_state.get_data = _get_data
+            fake_state.set_state = _set_state
+
+            with patch.object(sp.paths, "PLUGINS_DIR", str(dst_plugins)), \
+                 patch.object(sp, "throw_float_message", side_effect=_throw):
+                asyncio.run(sp.handler_waiting_for_plugin_file(fake_msg, fake_state))
+
+            self.assertIsNone(captured["state"])
+            self.assertTrue((dst_plugins / "tg_plug" / "__init__.py").is_file())
+            self.assertFalse((dst_plugins / "tg_plug.zip").exists())
+            self.assertIn("tg_plug/", captured["texts"][-1])
+
+
 if __name__ == "__main__":
     unittest.main()

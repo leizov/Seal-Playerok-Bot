@@ -1,3 +1,4 @@
+import asyncio
 import html
 import os
 from pathlib import Path
@@ -6,6 +7,7 @@ from aiogram import F, Router, types
 from aiogram.fsm.context import FSMContext
 
 import paths
+from core.plugins import install_plugin_zip
 
 from .. import callback_datas as calls
 from .. import states
@@ -37,7 +39,8 @@ def _sanitize_plugin_filename(file_name: str) -> str:
 def _waiting_plugin_file_text() -> str:
     return templ.do_action_text(
         "📥 Отправьте файл плагина в чат.\n\n"
-        "Поддерживаются любые файлы плагинов, включая <code>.py</code>, <code>.pyd</code>, <code>.so</code> и другие.\n"
+        "Поддерживаются <code>.py</code>, <code>.pyd</code>, <code>.so</code> и <code>.zip</code>-архивы "
+        "с плагином-папкой (распакуются автоматически).\n"
         "Для отмены нажмите <b>Назад</b>."
     )
 
@@ -65,6 +68,37 @@ async def handler_waiting_for_plugin_file(message: types.Message, state: FSMCont
 
         plugins_dir = Path(paths.PLUGINS_DIR)
         plugins_dir.mkdir(parents=True, exist_ok=True)
+        suffix = Path(file_name).suffix.lower()
+
+        if suffix == ".zip":
+            result = await asyncio.to_thread(install_plugin_zip, file_bytes, file_name, plugins_dir)
+            await state.set_state(None)
+
+            installed_name = html.escape(result["name"])
+            if result["kind"] == "folder":
+                action_word = "обновлён" if result["replaced"] else "распакован"
+                done_text = (
+                    f"✅ Плагин-папка <code>{installed_name}/</code> {action_word} из архива "
+                    f"<code>{html.escape(file_name)}</code> в <code>plugins/</code> "
+                    f"(файлов: <b>{result['files_count']}</b>).\n\n"
+                    "💡 Для подключения или обновления плагина используйте команду <code>/restart</code>."
+                )
+            else:
+                action_word = "обновлён" if result["replaced"] else "распакован"
+                done_text = (
+                    f"✅ Плагин <code>{installed_name}</code> {action_word} из архива "
+                    f"<code>{html.escape(file_name)}</code> в <code>plugins/</code>.\n\n"
+                    "💡 Для подключения или обновления плагина используйте команду <code>/restart</code>."
+                )
+
+            await throw_float_message(
+                state=state,
+                message=status_message or message,
+                text=templ.do_action_text(done_text),
+                reply_markup=templ.back_kb(calls.PluginsPagination(page=last_page).pack()),
+            )
+            return
+
         destination_path = plugins_dir / file_name
 
         if destination_path.exists() and destination_path.is_dir():
@@ -75,7 +109,6 @@ async def handler_waiting_for_plugin_file(message: types.Message, state: FSMCont
 
         await state.set_state(None)
 
-        suffix = destination_path.suffix.lower()
         extension_warning = ""
         if suffix and suffix not in _COMMON_PLUGIN_EXTENSIONS:
             extension_warning = (

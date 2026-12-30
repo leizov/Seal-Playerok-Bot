@@ -2,6 +2,7 @@ import html
 import os
 import shutil
 import tempfile
+import zipfile
 from pathlib import Path
 
 from aiogram import F, Router
@@ -24,18 +25,21 @@ router = Router()
 def _prepare_plugin_artifact(plugin_path: Path) -> tuple[Path, str, Path | None]:
     """
     Подготавливает файл для отправки в Telegram.
-    Если плагин — папка, создаёт временный zip.
+    Если плагин — папка, создаёт временный zip (без __pycache__ и .pyc).
     """
     if plugin_path.is_dir():
         temp_dir = Path(tempfile.mkdtemp(prefix="seal_plugin_export_"))
-        archive_base = temp_dir / plugin_path.name
-        archive_path = shutil.make_archive(
-            str(archive_base),
-            "zip",
-            root_dir=str(plugin_path.parent),
-            base_dir=plugin_path.name,
-        )
-        archive_file = Path(archive_path)
+        archive_file = temp_dir / f"{plugin_path.name}.zip"
+        with zipfile.ZipFile(archive_file, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for root, dirs, files in os.walk(plugin_path):
+                dirs[:] = [d for d in dirs if d != "__pycache__"]
+                root_path = Path(root)
+                for fname in files:
+                    if fname.endswith((".pyc", ".pyo")):
+                        continue
+                    full_path = root_path / fname
+                    arcname = Path(plugin_path.name) / full_path.relative_to(plugin_path)
+                    zf.write(full_path, arcname.as_posix())
         return archive_file, archive_file.name, temp_dir
 
     return plugin_path, plugin_path.name, None
@@ -112,7 +116,8 @@ async def callback_plugin_add_start(callback: CallbackQuery, state: FSMContext):
         message=callback.message,
         text=templ.do_action_text(
             "📥 Отправьте файл плагина в чат.\n\n"
-            "Поддерживаются любые файлы плагинов, включая <code>.py</code>, <code>.pyd</code>, <code>.so</code> и другие.\n"
+            "Поддерживаются <code>.py</code>, <code>.pyd</code>, <code>.so</code> и <code>.zip</code>-архивы "
+            "с плагином-папкой (распакуются автоматически).\n"
             "Для отмены нажмите <b>Назад</b>."
         ),
         reply_markup=templ.back_kb(calls.PluginsPagination(page=last_page).pack()),

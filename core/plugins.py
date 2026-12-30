@@ -626,3 +626,270 @@ async def connect_plugins(plugins: list[Plugin]):
     names = [f"{Fore.YELLOW}{plugin.meta.name} {Fore.LIGHTWHITE_EX}{plugin.meta.version}" for plugin in connected_plugins]
     if names:
         logger.info(f'{ACCENT_COLOR}{_format_string(len(connected_plugins))}: {f"{Fore.WHITE}, ".join(names)}')
+
+
+MAX_PLUGIN_ZIP_UNCOMPRESSED_BYTES = 100 * 1024 * 1024  # 100 МБ
+MAX_PLUGIN_ZIP_FILES = 2000
+_IGNORED_ZIP_PARTS = {"__MACOSX", "__pycache__"}
+_IGNORED_ZIP_FILENAMES = {".DS_Store", "Thumbs.db"}
+_IGNORED_ZIP_SUFFIXES = {".pyc", ".pyo"}
+_SINGLE_FILE_PLUGIN_SUFFIXES = {".py", ".pyd", ".so", ".dll"}
+
+
+def _sanitize_plugin_package_name(raw_name: str) -> str:
+    """Нормализует имя папки плагина до валидного имени Python-пакета."""
+    import keyword
+
+    cleaned = re.sub(r"[\s\-]+", "_", str(raw_name or "").strip())
+    if (
+        not cleaned
+        or cleaned.startswith(".")
+        or cleaned == "__pycache__"
+        or not cleaned.isidentifier()
+        or keyword.iskeyword(cleaned)
+    ):
+        raise ValueError(
+            f"Недопустимое имя папки плагина «{raw_name}»: "
+            "используйте латинские буквы, цифры и подчёркивание (как имя Python-пакета)."
+        )
+    return cleaned
+
+
+def _parse_zip_member_parts(raw_name: str) -> tuple[str, ...]:
+    """Разбирает путь внутри ZIP с защитой от zip-slip и абсолютных путей."""
+    from pathlib import PurePosixPath
+
+    normalized = str(raw_name or "").replace("\\", "/")
+    if normalized.startswith("/") or normalized.startswith("~"):
+        raise ValueError(f"Небезопасный абсолютный путь в архиве: {raw_name}")
+    parts = PurePosixPath(normalized).parts
+    if not parts:
+        return ()
+    if ":" in parts[0] or any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"Небезопасный путь в архиве: {raw_name}")
+    return parts
+
+
+def _is_ignored_zip_member(parts: tuple[str, ...]) -> bool:
+    if not parts:
+        return True
+    if any(part in _IGNORED_ZIP_PARTS for part in parts):
+        return True
+    basename = parts[-1]
+    if basename in _IGNORED_ZIP_FILENAMES:
+        return True
+    if Path(basename).suffix.lower() in _IGNORED_ZIP_SUFFIXES:
+        return True
+    return False
+
+
+def install_plugin_zip(
+    zip_bytes: bytes,
+    archive_name: str,
+    plugins_dir: Path | str | None = None,
+) -> dict:
+    """
+    Безопасно распаковывает ZIP-архив плагина в директорию ``plugins/``.
+
+    Поддерживаемые структуры архива:
+    1. Стандартный экспорт папки плагина: ``my_plugin/__init__.py`` (+ остальные файлы).
+    2. Плоский архив: ``__init__.py`` в корне архива (имя папки берётся из имени ``.zip``).
+    3. Двойная обёртка (например, архив с GitHub): ``repo-main/my_plugin/__init__.py``.
+    4. Одиночный файл плагина (``.py``, ``.pyd``, ``.so``, ``.dll``) внутри архива.
+
+    Выполняет проверки на zip-slip, симлинки, лимиты размера/числа файлов,
+    распаковывает во временную директорию и атомарно заменяет существующую папку (с откатом при ошибке).
+    """
+    import io
+    import shutil
+    import stat
+    import tempfile
+    import zipfile
+
+    if not zip_bytes:
+        raise ValueError("ZIP-архив пустой.")
+
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(zip_bytes), "r")
+    except zipfile.BadZipFile as e:
+        raise ValueError("Файл повреждён или не является корректным ZIP-архивом.") from e
+
+    with zf:
+        entries: list[tuple[zipfile.ZipInfo, tuple[str, ...]]] = []
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            mode_bits = (info.external_attr >> 16) & 0o170000
+            if stat.S_ISLNK(mode_bits):
+                raise ValueError("Архив содержит символические ссылки — установка отклонена.")
+            parts = _parse_zip_member_parts(info.filename)
+            if _is_ignored_zip_member(parts):
+                continue
+            entries.append((info, parts))
+            if len(entries) > MAX_PLUGIN_ZIP_FILES:
+                raise ValueError(f"В архиве слишком много файлов (лимит: {MAX_PLUGIN_ZIP_FILES}).")
+
+        if not entries:
+            raise ValueError("ZIP-архив пустой или не содержит файлов плагина.")
+
+        path_set = {parts for _, parts in entries}
+        top_dirs = {parts[0] for _, parts in entries if len(parts) >= 2}
+        root_files = [parts for _, parts in entries if len(parts) == 1]
+
+        install_kind: str | None = None
+        selected: list[tuple[zipfile.ZipInfo, tuple[str, ...]]] = []
+        target_name = ""
+
+        # 1) Плоский архив: __init__.py прямо в корне
+        if ("__init__.py",) in path_set:
+            install_kind = "folder"
+            target_name = _sanitize_plugin_package_name(Path(archive_name).stem)
+            selected = list(entries)
+
+        # 2) Одна корневая папка (стандартный экспорт плагина-папки или обёртка GitHub)
+        elif len(top_dirs) == 1 and not root_files:
+            outer = next(iter(top_dirs))
+            if (outer, "__init__.py") in path_set:
+                install_kind = "folder"
+                target_name = _sanitize_plugin_package_name(outer)
+                selected = [(info, parts[1:]) for info, parts in entries]
+            else:
+                init_subdirs = sorted({
+                    parts[1]
+                    for _, parts in entries
+                    if len(parts) >= 3 and parts[0] == outer and parts[2] == "__init__.py"
+                })
+                if len(init_subdirs) == 1:
+                    inner = init_subdirs[0]
+                    install_kind = "folder"
+                    target_name = _sanitize_plugin_package_name(inner)
+                    selected = [
+                        (info, parts[2:])
+                        for info, parts in entries
+                        if len(parts) >= 3 and parts[0] == outer and parts[1] == inner
+                    ]
+
+        # 3) Одиночный файл плагина (.py / .pyd / .so / .dll) внутри архива
+        if install_kind is None:
+            plugin_files = [
+                (info, parts)
+                for info, parts in entries
+                if parts[-1].lower() != "__init__.py"
+                and Path(parts[-1]).suffix.lower() in _SINGLE_FILE_PLUGIN_SUFFIXES
+                and (len(parts) == 1 or (len(parts) == 2 and len(top_dirs) == 1 and not root_files))
+            ]
+            other_code_files = [
+                parts
+                for _, parts in entries
+                if Path(parts[-1]).suffix.lower() in _SINGLE_FILE_PLUGIN_SUFFIXES
+            ]
+            if len(plugin_files) == 1 and len(other_code_files) == 1:
+                install_kind = "file"
+                info_one, parts_one = plugin_files[0]
+                target_name = os.path.basename(parts_one[-1])
+                selected = [(info_one, (target_name,))]
+
+        if install_kind is None or not selected:
+            raise ValueError(
+                "В ZIP-архиве не найден плагин. Для плагина-папки внутри архива "
+                "должен быть файл __init__.py (в корне или в папке плагина)."
+            )
+
+        plugins_root = Path(plugins_dir or paths.PLUGINS_DIR).resolve()
+        plugins_root.mkdir(parents=True, exist_ok=True)
+        stage_dir = Path(tempfile.mkdtemp(prefix=".seal_plugin_zip_", dir=str(plugins_root)))
+
+        try:
+            payload_dir = stage_dir / "payload"
+            payload_dir.mkdir(parents=True, exist_ok=True)
+            payload_root = payload_dir.resolve()
+
+            total_written = 0
+            for info, rel_parts in selected:
+                dest_file = (payload_root.joinpath(*rel_parts)).resolve()
+                if payload_root != dest_file and payload_root not in dest_file.parents:
+                    raise ValueError(f"Небезопасный путь распаковки: {'/'.join(rel_parts)}")
+                dest_file.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as src, open(dest_file, "wb") as dst:
+                    while True:
+                        chunk = src.read(65536)
+                        if not chunk:
+                            break
+                        total_written += len(chunk)
+                        if total_written > MAX_PLUGIN_ZIP_UNCOMPRESSED_BYTES:
+                            raise ValueError(
+                                f"Распакованный архив превышает лимит "
+                                f"({MAX_PLUGIN_ZIP_UNCOMPRESSED_BYTES // (1024 * 1024)} МБ)."
+                            )
+                        dst.write(chunk)
+
+            if install_kind == "folder":
+                dest_dir = (plugins_root / target_name).resolve()
+                if plugins_root not in dest_dir.parents:
+                    raise ValueError("Некорректный путь установки плагина.")
+                if dest_dir.exists() and not dest_dir.is_dir():
+                    raise ValueError(
+                        f"Невозможно установить плагин-папку «{target_name}»: "
+                        f"в plugins/ уже существует файл с таким именем."
+                    )
+
+                replaced = dest_dir.exists()
+                backup_dir = stage_dir / "__backup_old__"
+                if replaced:
+                    try:
+                        shutil.move(str(dest_dir), str(backup_dir))
+                    except PermissionError as e:
+                        raise ValueError(
+                            f"Не удалось заменить папку «{target_name}» — файлы заняты процессом. "
+                            "Удалите старый плагин и повторите загрузку."
+                        ) from e
+                try:
+                    shutil.move(str(payload_dir), str(dest_dir))
+                except Exception:
+                    if replaced and backup_dir.exists() and not dest_dir.exists():
+                        try:
+                            shutil.move(str(backup_dir), str(dest_dir))
+                        except Exception:
+                            pass
+                    raise
+
+                logger.info(
+                    "📦 Плагин-папка %s %s из ZIP-архива %s (файлов: %d)",
+                    target_name,
+                    "обновлён" if replaced else "установлен",
+                    archive_name,
+                    len(selected),
+                )
+                return {
+                    "kind": "folder",
+                    "name": target_name,
+                    "path": dest_dir,
+                    "files_count": len(selected),
+                    "replaced": replaced,
+                }
+
+            # install_kind == "file"
+            dest_file = (plugins_root / target_name).resolve()
+            if plugins_root not in dest_file.parents:
+                raise ValueError("Некорректный путь установки плагина.")
+            if dest_file.exists() and dest_file.is_dir():
+                raise ValueError("Невозможно перезаписать директорию файлом плагина.")
+
+            replaced = dest_file.exists()
+            os.replace(payload_dir / target_name, dest_file)
+            logger.info(
+                "📦 Файл плагина %s %s из ZIP-архива %s",
+                target_name,
+                "обновлён" if replaced else "установлен",
+                archive_name,
+            )
+            return {
+                "kind": "file",
+                "name": target_name,
+                "path": dest_file,
+                "files_count": 1,
+                "replaced": replaced,
+            }
+        finally:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+
