@@ -1,4 +1,5 @@
 import asyncio
+import functools
 import html
 import logging
 import os
@@ -9,6 +10,7 @@ from aiogram.types import CallbackQuery, FSInputFile
 
 from core.config_backup import (
     BackupExportResult,
+    BackupRestoreOptions,
     TELEGRAM_BOT_DOWNLOAD_LIMIT,
     apply_backup_payload,
     export_backup_files,
@@ -25,6 +27,24 @@ from ..helpful import throw_float_message
 
 router = Router()
 logger = logging.getLogger("seal.telegram.config_backup")
+
+_RESTORE_TOGGLE_MAP = {
+    templ.CONFIG_BACKUP_TOGGLE_PL_AUTH_CB: (
+        "transfer_playerok_auth",
+        "has_playerok_auth",
+        "В этом backup нет API-ключа и cookies Playerok.",
+    ),
+    templ.CONFIG_BACKUP_TOGGLE_PL_PROXY_CB: (
+        "transfer_playerok_proxy",
+        "has_playerok_proxy",
+        "В этом backup прокси Playerok не задан.",
+    ),
+    templ.CONFIG_BACKUP_TOGGLE_TG_SETTINGS_CB: (
+        "transfer_telegram_settings",
+        "has_telegram_settings",
+        "В этом backup нет настроек Telegram (пользователей и прокси).",
+    ),
+}
 
 
 def _backup_summary(payload: dict, backup_path: str, *, is_zip: bool = False) -> str:
@@ -55,6 +75,8 @@ async def _remove_pending_backup_from_state(state: FSMContext) -> None:
     await state.update_data(
         config_backup_pending_path=None,
         config_backup_pending_summary=None,
+        config_backup_restore_options=None,
+        config_backup_available_sections=None,
     )
 
 
@@ -169,6 +191,48 @@ async def callback_config_backup_import_start(callback: CallbackQuery, state: FS
     )
 
 
+@router.callback_query(F.data.in_(tuple(_RESTORE_TOGGLE_MAP.keys())))
+async def callback_config_backup_toggle_option(callback: CallbackQuery, state: FSMContext):
+    config = sett.get("config")
+    if callback.from_user.id not in config["telegram"]["bot"].get("signed_users", []):
+        await callback.answer("❌ Нет доступа к backup", show_alert=True)
+        return
+
+    data = await state.get_data()
+    pending_path = data.get("config_backup_pending_path")
+    if not pending_path or not os.path.exists(pending_path):
+        await state.set_state(None)
+        await throw_float_message(
+            state=state,
+            message=callback.message,
+            text=templ.do_action_text(
+                "❌ Файл backup для восстановления не найден. Загрузите backup снова."
+            ),
+            reply_markup=templ.config_backup_kb(),
+            callback=callback,
+        )
+        return
+
+    option_key, available_key, missing_alert = _RESTORE_TOGGLE_MAP[callback.data]
+    available = data.get("config_backup_available_sections") or {}
+    if not available.get(available_key):
+        await callback.answer(missing_alert, show_alert=True)
+        return
+
+    options = BackupRestoreOptions.from_dict(data.get("config_backup_restore_options")).to_dict()
+    options[option_key] = not bool(options.get(option_key, False))
+    await state.update_data(config_backup_restore_options=options)
+
+    summary = data.get("config_backup_pending_summary") or "Файл загружен и ожидает подтверждения."
+    await throw_float_message(
+        state=state,
+        message=callback.message,
+        text=templ.config_backup_confirm_text(summary, options, available),
+        reply_markup=templ.config_backup_confirm_kb(options, available),
+        callback=callback,
+    )
+
+
 @router.callback_query(F.data == templ.CONFIG_BACKUP_CANCEL_CB)
 async def callback_config_backup_import_cancel(callback: CallbackQuery, state: FSMContext):
     await _remove_pending_backup_from_state(state)
@@ -191,6 +255,8 @@ async def callback_config_backup_import_confirm(callback: CallbackQuery, state: 
 
     data = await state.get_data()
     pending_path = data.get("config_backup_pending_path")
+    restore_options = BackupRestoreOptions.from_dict(data.get("config_backup_restore_options"))
+    available = data.get("config_backup_available_sections") or {}
 
     if not pending_path or not os.path.exists(pending_path):
         await state.set_state(None)
@@ -240,7 +306,15 @@ async def callback_config_backup_import_confirm(callback: CallbackQuery, state: 
             callback=callback,
         )
 
-        await loop.run_in_executor(None, apply_backup_payload, payload)
+        await loop.run_in_executor(
+            None,
+            functools.partial(
+                apply_backup_payload,
+                payload,
+                restore_options,
+                actor_user_id=callback.from_user.id,
+            ),
+        )
         await _remove_pending_backup_from_state(state)
         await state.set_state(None)
         await throw_float_message(
@@ -257,10 +331,7 @@ async def callback_config_backup_import_confirm(callback: CallbackQuery, state: 
             text=templ.do_action_text(
                 f"❌ Не удалось применить backup: <code>{html.escape(str(e))}</code>"
             ),
-            reply_markup=templ.confirm_kb(
-                confirm_cb=templ.CONFIG_BACKUP_CONFIRM_CB,
-                cancel_cb=templ.CONFIG_BACKUP_CANCEL_CB,
-            ),
+            reply_markup=templ.config_backup_confirm_kb(restore_options.to_dict(), available),
         )
     finally:
         if exported is not None:

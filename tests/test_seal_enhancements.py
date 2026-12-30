@@ -1090,7 +1090,8 @@ class TestConfigBackupZipAndDualExport(unittest.TestCase):
                 self.assertLess(zip_sz, orig_sz)
                 self.assertTrue(cb.validate_backup_payload(cb.load_backup_payload(Path(out_zip).read_bytes()))[0])
 
-                # 5. Применение из .zip восстанавливает все файлы и сохраняет локальную секцию telegram
+                # 5. По умолчанию при применении из .zip чувствительные секции НЕ переносятся,
+                #    а при включении transfer_playerok_auth=True API-ключ переносится (токен TG никогда не переносится).
                 (settings_dir / "chat_images" / "banner.png").unlink()
                 (settings_dir / "config.json").write_text(
                     json.dumps({"telegram": {"api": {"token": "NEW_MACHINE_TG_TOKEN"}}}),
@@ -1098,6 +1099,14 @@ class TestConfigBackupZipAndDualExport(unittest.TestCase):
                 )
                 cb.apply_backup_payload(loaded_zip)
                 self.assertEqual((settings_dir / "chat_images" / "banner.png").read_bytes(), fake_png)
+                restored_cfg_default = json.loads((settings_dir / "config.json").read_text(encoding="utf-8"))
+                self.assertEqual(restored_cfg_default["telegram"]["api"]["token"], "NEW_MACHINE_TG_TOKEN")
+                self.assertEqual(restored_cfg_default.get("playerok", {}).get("api", {}).get("api_key", ""), "")
+
+                cb.apply_backup_payload(
+                    loaded_zip,
+                    cb.BackupRestoreOptions(transfer_playerok_auth=True),
+                )
                 restored_cfg = json.loads((settings_dir / "config.json").read_text(encoding="utf-8"))
                 self.assertEqual(restored_cfg["telegram"]["api"]["token"], "NEW_MACHINE_TG_TOKEN")
                 self.assertEqual(restored_cfg["playerok"]["api"]["api_key"], "plk_secret")
@@ -1197,6 +1206,15 @@ class TestConfigBackupZipAndDualExport(unittest.TestCase):
                     self.assertIs(st_box["state"], states.ConfigBackupStates.waiting_for_restore_confirmation)
                     pending = st_box["data"].get("config_backup_pending_path")
                     self.assertTrue(pending and os.path.exists(pending))
+                    # По умолчанию все 3 переключателя выключены
+                    self.assertEqual(
+                        st_box["data"].get("config_backup_restore_options"),
+                        {
+                            "transfer_playerok_auth": False,
+                            "transfer_playerok_proxy": False,
+                            "transfer_telegram_settings": False,
+                        },
+                    )
                     os.remove(pending)
                 finally:
                     res_both.cleanup()
@@ -1212,6 +1230,238 @@ class TestConfigBackupZipAndDualExport(unittest.TestCase):
                     self.assertTrue(res_strip.extra_json_path.endswith(".json"))
                 finally:
                     res_strip.cleanup()
+
+    def test_selective_backup_export_restore_options_and_tg_toggles(self):
+        import asyncio
+        import json
+        from core import config_backup as cb
+        from tgbot.callback_handlers import config_backup as cb_handler
+        from tgbot.templates import config_backup as cb_templ
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_dir, storage_dir, cache_dir, _ = self._populate_fake_bot_dirs(tmp)
+            cfg_file = settings_dir / "config.json"
+
+            # --- 1. Проверяем экспорт: токен TG вырезается, но signed_users, прокси TG и Playerok сохраняются ---
+            source_cfg = {
+                "activation_code": "ACT-SRC",
+                "telegram": {
+                    "api": {
+                        "token": "SECRET_SRC_BOT_TOKEN",
+                        "mode": "proxy",
+                        "proxy": "socks5://tg-src:1080",
+                        "custom_api_url": "",
+                        "auto_fallback": False,
+                    },
+                    "bot": {
+                        "password": "src_password",
+                        "password_auth_enabled": False,
+                        "signed_users": [222, 333],
+                    },
+                },
+                "playerok": {
+                    "api": {
+                        "api_key": "",
+                        "token": "src_cookie_token",
+                        "cookies": "token=src_cookies",
+                        "user_id": "u_src",
+                        "username": "src_user",
+                        "user_agent": "SrcUA",
+                        "proxy": "http://pl-src-proxy:8080",
+                        "requests_timeout": 25,
+                    },
+                    "watermark": {"enabled": False, "value": "FromBackup"},
+                },
+            }
+            cfg_file.write_text(json.dumps(source_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            with patch.object(cb.paths, "BOT_SETTINGS_DIR", str(settings_dir)), \
+                 patch.object(cb.paths, "STORAGE_DIR", str(storage_dir)), \
+                 patch.object(cb.paths, "CACHE_DIR", str(cache_dir)), \
+                 patch.object(cb.paths, "CONFIG_FILE", str(cfg_file)):
+                exported_payload = cb.create_backup_payload(include_images=False)
+                exported_cfg = json.loads(
+                    cb._decode_entry(exported_payload["bot_settings"]["config.json"]).decode("utf-8")
+                )
+                # Токен Telegram-бота никогда не попадает в backup!
+                self.assertNotIn("token", exported_cfg["telegram"]["api"])
+                self.assertEqual(exported_cfg["telegram"]["api"]["proxy"], "socks5://tg-src:1080")
+                self.assertEqual(exported_cfg["telegram"]["bot"]["signed_users"], [222, 333])
+
+                # Проверка инспекции секций
+                avail = cb.inspect_backup_transferable_sections(exported_payload)
+                self.assertTrue(avail["has_playerok_auth"])
+                self.assertEqual(avail["playerok_auth_kind"], "cookies")
+                self.assertTrue(avail["has_playerok_proxy"])
+                self.assertTrue(avail["has_telegram_settings"])
+                self.assertEqual(avail["telegram_users_count"], 2)
+                self.assertTrue(avail["has_telegram_proxy"])
+
+                # --- 2. Настраиваем целевой бот (на API-ключе, со своим прокси и TG) ---
+                local_cfg = {
+                    "activation_code": "ACT-LOCAL",
+                    "telegram": {
+                        "api": {
+                            "token": "LOCAL_BOT_TOKEN",
+                            "mode": "direct",
+                            "proxy": "socks5://tg-local:1080",
+                            "custom_api_url": "",
+                            "auto_fallback": True,
+                        },
+                        "bot": {
+                            "password": "local_password",
+                            "password_auth_enabled": True,
+                            "signed_users": [111],
+                        },
+                    },
+                    "playerok": {
+                        "api": {
+                            "api_key": "plk_bound_current",
+                            "token": "",
+                            "cookies": "",
+                            "user_id": "u_local",
+                            "username": "local_user",
+                            "user_agent": "LocalUA",
+                            "proxy": "http://pl-local-proxy:8080",
+                            "requests_timeout": 10,
+                        },
+                        "watermark": {"enabled": True, "value": "OldLocal"},
+                    },
+                }
+
+                # 2a. По умолчанию (все 3 выключены): ни cookies, ни прокси Playerok, ни настройки TG не перезаписываются!
+                cfg_file.write_text(json.dumps(local_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+                cb.apply_backup_payload(exported_payload)
+                res_default = json.loads(cfg_file.read_text(encoding="utf-8"))
+                self.assertEqual(res_default["playerok"]["api"]["api_key"], "plk_bound_current")
+                self.assertEqual(res_default["playerok"]["api"]["cookies"], "")
+                self.assertEqual(res_default["playerok"]["api"]["proxy"], "http://pl-local-proxy:8080")
+                self.assertEqual(res_default["telegram"]["api"]["token"], "LOCAL_BOT_TOKEN")
+                self.assertEqual(res_default["telegram"]["api"]["proxy"], "socks5://tg-local:1080")
+                self.assertEqual(res_default["telegram"]["bot"]["signed_users"], [111])
+                self.assertEqual(res_default["activation_code"], "ACT-LOCAL")
+                # Рабочие настройки из backup применились
+                self.assertEqual(res_default["playerok"]["api"]["requests_timeout"], 25)
+                self.assertEqual(res_default["playerok"]["watermark"], {"enabled": False, "value": "FromBackup"})
+
+                # 2b. Включаем ТОЛЬКО прокси Playerok
+                cfg_file.write_text(json.dumps(local_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+                cb.apply_backup_payload(
+                    exported_payload,
+                    cb.BackupRestoreOptions(transfer_playerok_proxy=True),
+                )
+                res_proxy = json.loads(cfg_file.read_text(encoding="utf-8"))
+                self.assertEqual(res_proxy["playerok"]["api"]["api_key"], "plk_bound_current")
+                self.assertEqual(res_proxy["playerok"]["api"]["cookies"], "")
+                self.assertEqual(res_proxy["playerok"]["api"]["proxy"], "http://pl-src-proxy:8080")
+                self.assertEqual(res_proxy["telegram"]["bot"]["signed_users"], [111])
+
+                # 2c. Включаем ТОЛЬКО настройки Telegram (переносятся юзеры и прокси TG, токен бота сохранён, оператор 111 не потерян!)
+                # Даже если в чужом/ручном backup вдруг окажется поле telegram.api.token — оно игнорируется!
+                crafted_payload = json.loads(json.dumps(exported_payload))
+                crafted_cfg = json.loads(crafted_payload["bot_settings"]["config.json"]["content"])
+                crafted_cfg["telegram"]["api"]["token"] = "EVIL_BACKUP_TOKEN"
+                crafted_payload["bot_settings"]["config.json"]["content"] = json.dumps(crafted_cfg)
+
+                cfg_file.write_text(json.dumps(local_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+                cb.apply_backup_payload(
+                    crafted_payload,
+                    cb.BackupRestoreOptions(transfer_telegram_settings=True),
+                    actor_user_id=111,
+                )
+                res_tg = json.loads(cfg_file.read_text(encoding="utf-8"))
+                self.assertEqual(res_tg["telegram"]["api"]["token"], "LOCAL_BOT_TOKEN")
+                self.assertEqual(res_tg["telegram"]["api"]["proxy"], "socks5://tg-src:1080")
+                self.assertEqual(res_tg["telegram"]["api"]["mode"], "proxy")
+                self.assertFalse(res_tg["telegram"]["api"]["auto_fallback"])
+                self.assertEqual(res_tg["telegram"]["bot"]["signed_users"], [222, 333, 111])
+                self.assertFalse(res_tg["telegram"]["bot"]["password_auth_enabled"])
+                # Playerok auth и прокси остались локальными
+                self.assertEqual(res_tg["playerok"]["api"]["api_key"], "plk_bound_current")
+                self.assertEqual(res_tg["playerok"]["api"]["proxy"], "http://pl-local-proxy:8080")
+
+                # 2d. Включаем ТОЛЬКО куки / API-ключ Playerok
+                cfg_file.write_text(json.dumps(local_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+                cb.apply_backup_payload(
+                    exported_payload,
+                    cb.BackupRestoreOptions(transfer_playerok_auth=True),
+                )
+                res_auth = json.loads(cfg_file.read_text(encoding="utf-8"))
+                self.assertEqual(res_auth["playerok"]["api"]["api_key"], "")
+                self.assertEqual(res_auth["playerok"]["api"]["cookies"], "token=src_cookies")
+                self.assertEqual(res_auth["playerok"]["api"]["token"], "src_cookie_token")
+                # Прокси Playerok и Telegram остались локальными
+                self.assertEqual(res_auth["playerok"]["api"]["proxy"], "http://pl-local-proxy:8080")
+                self.assertEqual(res_auth["telegram"]["bot"]["signed_users"], [111])
+
+                # 2e. Бэкап без config.json не должен удалять bot_settings/config.json
+                no_cfg_payload = {
+                    "schema": cb.BACKUP_SCHEMA,
+                    "version": cb.BACKUP_VERSION,
+                    "created_at": "2026-12-01T00:00:00+00:00",
+                    "bot_settings": {},
+                    "plugins_storage": {},
+                    "meta": {"bot_settings_files": 0, "plugin_folders": 0, "plugin_files": 0},
+                }
+                cb.apply_backup_payload(no_cfg_payload)
+                self.assertTrue(cfg_file.exists())
+
+                # --- 3. Проверяем интерактивное переключение кнопок в Telegram callback ---
+                pending_zip = cb.save_backup_payload_to_zip(exported_payload, "pending_toggle_test")
+                try:
+                    st_box = {
+                        "data": {
+                            "config_backup_pending_path": pending_zip,
+                            "config_backup_pending_summary": "summary",
+                            "config_backup_restore_options": cb.BackupRestoreOptions().to_dict(),
+                            "config_backup_available_sections": avail,
+                        }
+                    }
+                    fake_state = MagicMock()
+
+                    async def _get_data():
+                        return dict(st_box["data"])
+
+                    async def _upd_data(**kw):
+                        st_box["data"].update(kw)
+
+                    fake_state.get_data = _get_data
+                    fake_state.update_data = _upd_data
+
+                    rendered = []
+
+                    async def _throw(**kw):
+                        rendered.append(kw)
+
+                    alerts = []
+
+                    async def _ans(text="", show_alert=False):
+                        alerts.append((text, show_alert))
+
+                    fake_cb = MagicMock()
+                    fake_cb.from_user = pytypes.SimpleNamespace(id=111)
+                    fake_cb.data = cb_templ.CONFIG_BACKUP_TOGGLE_TG_SETTINGS_CB
+                    fake_cb.answer = _ans
+
+                    with patch.object(cb_handler.sett, "get", return_value=local_cfg), \
+                         patch.object(cb_handler, "throw_float_message", side_effect=_throw):
+                        asyncio.run(cb_handler.callback_config_backup_toggle_option(fake_cb, fake_state))
+                        self.assertTrue(st_box["data"]["config_backup_restore_options"]["transfer_telegram_settings"])
+                        self.assertFalse(st_box["data"]["config_backup_restore_options"]["transfer_playerok_auth"])
+                        self.assertIn("✅ перенести из backup", rendered[-1]["text"])
+
+                        # Если секции нет в backup -> кнопка не включается и показывается alert
+                        st_box["data"]["config_backup_available_sections"] = {
+                            **avail,
+                            "has_playerok_proxy": False,
+                        }
+                        fake_cb.data = cb_templ.CONFIG_BACKUP_TOGGLE_PL_PROXY_CB
+                        asyncio.run(cb_handler.callback_config_backup_toggle_option(fake_cb, fake_state))
+                        self.assertFalse(st_box["data"]["config_backup_restore_options"]["transfer_playerok_proxy"])
+                        self.assertTrue(alerts and alerts[-1][1])
+                finally:
+                    if os.path.exists(pending_zip):
+                        os.remove(pending_zip)
 
 
 if __name__ == "__main__":

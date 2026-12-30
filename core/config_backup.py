@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 from dataclasses import dataclass
 import gzip
 import io
@@ -36,6 +37,31 @@ TELEGRAM_BOT_UPLOAD_LIMIT = 50 * 1000 * 1000
 MAX_BACKUP_UNCOMPRESSED_BYTES = 150 * 1024 * 1024
 MAX_BACKUP_ARCHIVE_FILES = 5000
 _MACHINE_SPECIFIC_CONFIG_SECTIONS = ("telegram",)
+
+
+@dataclass
+class BackupRestoreOptions:
+    """Выбор пользователя при загрузке backup: какие чувствительные параметры переносить."""
+    transfer_playerok_auth: bool = False
+    transfer_playerok_proxy: bool = False
+    transfer_telegram_settings: bool = False
+
+    def to_dict(self) -> dict[str, bool]:
+        return {
+            "transfer_playerok_auth": bool(self.transfer_playerok_auth),
+            "transfer_playerok_proxy": bool(self.transfer_playerok_proxy),
+            "transfer_telegram_settings": bool(self.transfer_telegram_settings),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "BackupRestoreOptions":
+        if not isinstance(data, dict):
+            return cls()
+        return cls(
+            transfer_playerok_auth=bool(data.get("transfer_playerok_auth", False)),
+            transfer_playerok_proxy=bool(data.get("transfer_playerok_proxy", False)),
+            transfer_telegram_settings=bool(data.get("transfer_telegram_settings", False)),
+        )
 
 
 @dataclass
@@ -187,15 +213,125 @@ def _safe_remove_file(abs_path: str) -> None:
         os.remove(abs_path)
 
 
+_PLAYEROK_AUTH_FIELDS = (
+    "api_key",
+    "token",
+    "cookies",
+    "user_id",
+    "username",
+    "user_agent",
+)
+_PLAYEROK_PROXY_FIELDS = ("proxy",)
+_TELEGRAM_CONNECTION_FIELDS = (
+    "mode",
+    "proxy",
+    "custom_api_url",
+    "auto_fallback",
+)
+
+
+def _normalize_signed_users(raw: Any) -> list[int]:
+    if not isinstance(raw, list):
+        return []
+    result: list[int] = []
+    seen: set[int] = set()
+    for item in raw:
+        try:
+            uid = int(item)
+        except (TypeError, ValueError):
+            continue
+        if uid in seen:
+            continue
+        seen.add(uid)
+        result.append(uid)
+    return result
+
+
+def inspect_backup_transferable_sections(payload: dict[str, Any]) -> dict[str, Any]:
+    """
+    Определяет, какие из 3 опциональных блоков присутствуют в загруженном backup:
+    1. Куки / API-ключ Playerok
+    2. Прокси Playerok
+    3. Настройки Telegram (авторизованные пользователи и прокси/подключение TG; токен бота никогда не переносится)
+    """
+    info: dict[str, Any] = {
+        "has_playerok_auth": False,
+        "playerok_auth_kind": "",
+        "has_playerok_proxy": False,
+        "has_telegram_settings": False,
+        "telegram_users_count": 0,
+        "has_telegram_proxy": False,
+    }
+    bot_settings = payload.get("bot_settings") if isinstance(payload, dict) else None
+    if not isinstance(bot_settings, dict):
+        return info
+    cfg_entry = bot_settings.get(_CONFIG_REL_PATH)
+    if not isinstance(cfg_entry, dict):
+        return info
+    try:
+        cfg = json.loads(_decode_entry(cfg_entry).decode("utf-8"))
+    except Exception:
+        return info
+    if not isinstance(cfg, dict):
+        return info
+
+    pl = cfg.get("playerok")
+    pl_api = pl.get("api") if isinstance(pl, dict) else None
+    if isinstance(pl_api, dict):
+        has_api_key = bool(str(pl_api.get("api_key") or "").strip())
+        has_cookies = bool(str(pl_api.get("cookies") or "").strip() or str(pl_api.get("token") or "").strip())
+        if has_api_key:
+            info["has_playerok_auth"] = True
+            info["playerok_auth_kind"] = "api_key"
+        elif has_cookies:
+            info["has_playerok_auth"] = True
+            info["playerok_auth_kind"] = "cookies"
+        info["has_playerok_proxy"] = bool(str(pl_api.get("proxy") or "").strip())
+
+    tg = cfg.get("telegram")
+    if isinstance(tg, dict):
+        tg_bot = tg.get("bot") if isinstance(tg.get("bot"), dict) else {}
+        tg_api = tg.get("api") if isinstance(tg.get("api"), dict) else {}
+        users = _normalize_signed_users(tg_bot.get("signed_users"))
+        has_tg_proxy = bool(
+            str(tg_api.get("proxy") or "").strip()
+            or str(tg_api.get("custom_api_url") or "").strip()
+        )
+        has_tg_mode = bool(str(tg_api.get("mode") or "").strip())
+        has_tg_password = bool(str(tg_bot.get("password") or "").strip())
+        info["telegram_users_count"] = len(users)
+        info["has_telegram_proxy"] = has_tg_proxy
+        info["has_telegram_settings"] = bool(users or has_tg_proxy or has_tg_mode or has_tg_password)
+
+    return info
+
+
 def _strip_machine_specific_sections(entry: dict[str, str]) -> dict[str, str]:
+    """
+    При выгрузке всегда удаляем токен Telegram-бота (telegram.api.token).
+    Авторизованных пользователей, прокси Telegram и параметры Playerok оставляем в backup,
+    чтобы при загрузке пользователь мог сам выбрать, что из этого переносить.
+    """
     config = json.loads(_decode_entry(entry).decode("utf-8"))
-    for section in _MACHINE_SPECIFIC_CONFIG_SECTIONS:
-        config.pop(section, None)
+    if isinstance(config, dict):
+        tg = config.get("telegram")
+        if isinstance(tg, dict):
+            tg_api = tg.get("api")
+            if isinstance(tg_api, dict):
+                tg_api.pop("token", None)
     return {"encoding": "utf-8", "content": json.dumps(config, ensure_ascii=False, indent=4)}
 
 
-def _preserve_machine_specific_sections(entry: dict[str, str]) -> dict[str, str]:
+def _preserve_machine_specific_sections(
+    entry: dict[str, str],
+    restore_options: BackupRestoreOptions | None = None,
+    *,
+    actor_user_id: int | None = None,
+) -> dict[str, str]:
+    options = restore_options if isinstance(restore_options, BackupRestoreOptions) else BackupRestoreOptions()
     incoming = json.loads(_decode_entry(entry).decode("utf-8"))
+    if not isinstance(incoming, dict):
+        return entry
     try:
         with open(paths.CONFIG_FILE, "r", encoding="utf-8") as f:
             current = json.load(f)
@@ -203,11 +339,115 @@ def _preserve_machine_specific_sections(entry: dict[str, str]) -> dict[str, str]
         current = {}
     if not isinstance(current, dict):
         current = {}
-    for section in _MACHINE_SPECIFIC_CONFIG_SECTIONS:
-        if section in current:
-            incoming[section] = current[section]
+
+    # Сохраняем код активации текущего бота, если он уже задан
+    cur_activation = str(current.get("activation_code") or "").strip()
+    if cur_activation:
+        incoming["activation_code"] = current["activation_code"]
+
+    # --- 1 & 2. Playerok auth (куки / API-ключ) и прокси Playerok ---
+    current_pl = current.get("playerok") if isinstance(current.get("playerok"), dict) else {}
+    current_api = current_pl.get("api") if isinstance(current_pl.get("api"), dict) else {}
+
+    incoming_pl = incoming.get("playerok")
+    if not isinstance(incoming_pl, dict):
+        incoming_pl = {}
+        incoming["playerok"] = incoming_pl
+    incoming_api = incoming_pl.get("api")
+    if not isinstance(incoming_api, dict):
+        incoming_api = {}
+        incoming_pl["api"] = incoming_api
+
+    backup_has_pl_auth = any(
+        str(incoming_api.get(field) or "").strip()
+        for field in ("api_key", "cookies", "token")
+    )
+    if not (options.transfer_playerok_auth and backup_has_pl_auth):
+        for field in _PLAYEROK_AUTH_FIELDS:
+            if field in current_api:
+                incoming_api[field] = current_api[field]
+            else:
+                incoming_api.pop(field, None)
+    else:
+        # Гарантируем, что при переносе auth из backup отсутствующие поля не унаследуются
+        for field in _PLAYEROK_AUTH_FIELDS:
+            incoming_api.setdefault(field, "")
+
+    backup_has_pl_proxy = bool(str(incoming_api.get("proxy") or "").strip())
+    if not (options.transfer_playerok_proxy and backup_has_pl_proxy):
+        for field in _PLAYEROK_PROXY_FIELDS:
+            if field in current_api:
+                incoming_api[field] = current_api[field]
+            else:
+                incoming_api.pop(field, None)
+
+    # --- 3. Настройки Telegram (авторизованные пользователи и прокси/подключение TG; токен бота НИКОГДА не переносится) ---
+    current_tg = copy.deepcopy(current["telegram"]) if isinstance(current.get("telegram"), dict) else None
+    incoming_tg = incoming.get("telegram") if isinstance(incoming.get("telegram"), dict) else None
+
+    if not options.transfer_telegram_settings or incoming_tg is None:
+        if current_tg is not None:
+            incoming["telegram"] = current_tg
         else:
-            incoming.pop(section, None)
+            incoming.pop("telegram", None)
+    else:
+        merged_tg: dict[str, Any] = copy.deepcopy(current_tg) if isinstance(current_tg, dict) else {}
+        current_tg_api = (
+            current_tg.get("api")
+            if isinstance(current_tg, dict) and isinstance(current_tg.get("api"), dict)
+            else {}
+        )
+        has_current_token = "token" in current_tg_api
+        current_token_val = current_tg_api.get("token")
+
+        incoming_tg_api = incoming_tg.get("api") if isinstance(incoming_tg.get("api"), dict) else {}
+        has_backup_tg_conn = bool(
+            str(incoming_tg_api.get("proxy") or "").strip()
+            or str(incoming_tg_api.get("custom_api_url") or "").strip()
+            or str(incoming_tg_api.get("mode") or "").strip()
+        )
+        if has_backup_tg_conn:
+            merged_api = merged_tg.get("api")
+            if not isinstance(merged_api, dict):
+                merged_api = {}
+                merged_tg["api"] = merged_api
+            for field in _TELEGRAM_CONNECTION_FIELDS:
+                if field in incoming_tg_api:
+                    merged_api[field] = incoming_tg_api[field]
+
+        # Токен Telegram-бота жёстко сохраняем локальным (никогда не берём из backup)
+        if has_current_token:
+            merged_api = merged_tg.get("api")
+            if not isinstance(merged_api, dict):
+                merged_api = {}
+                merged_tg["api"] = merged_api
+            merged_api["token"] = current_token_val
+        elif isinstance(merged_tg.get("api"), dict):
+            merged_tg["api"].pop("token", None)
+
+        incoming_tg_bot = incoming_tg.get("bot") if isinstance(incoming_tg.get("bot"), dict) else {}
+        if incoming_tg_bot:
+            merged_bot = merged_tg.get("bot")
+            if not isinstance(merged_bot, dict):
+                merged_bot = {}
+                merged_tg["bot"] = merged_bot
+            incoming_users = _normalize_signed_users(incoming_tg_bot.get("signed_users"))
+            if incoming_users:
+                if actor_user_id is not None:
+                    try:
+                        actor_int = int(actor_user_id)
+                        if actor_int not in incoming_users:
+                            incoming_users.append(actor_int)
+                    except (TypeError, ValueError):
+                        pass
+                merged_bot["signed_users"] = incoming_users
+            if "password_auth_enabled" in incoming_tg_bot:
+                merged_bot["password_auth_enabled"] = bool(incoming_tg_bot["password_auth_enabled"])
+            if str(incoming_tg_bot.get("password") or "").strip():
+                merged_bot["password"] = incoming_tg_bot["password"]
+
+        incoming["telegram"] = merged_tg
+
     return {"encoding": "utf-8", "content": json.dumps(incoming, ensure_ascii=False, indent=4)}
 
 
@@ -769,14 +1009,23 @@ def convert_backup_json_to_zip(
     return out_zip, orig_size, os.path.getsize(out_zip)
 
 
-def apply_backup_payload(payload: dict[str, Any]) -> None:
+def apply_backup_payload(
+    payload: dict[str, Any],
+    restore_options: BackupRestoreOptions | None = None,
+    *,
+    actor_user_id: int | None = None,
+) -> None:
     ensure_valid_backup_payload(payload)
 
     bot_settings_payload: dict[str, dict[str, str]] = payload["bot_settings"]
     plugins_payload: dict[str, dict[str, dict[str, str]]] = payload["plugins_storage"]
     if _CONFIG_REL_PATH in bot_settings_payload:
         bot_settings_payload = dict(bot_settings_payload)
-        bot_settings_payload[_CONFIG_REL_PATH] = _preserve_machine_specific_sections(bot_settings_payload[_CONFIG_REL_PATH])
+        bot_settings_payload[_CONFIG_REL_PATH] = _preserve_machine_specific_sections(
+            bot_settings_payload[_CONFIG_REL_PATH],
+            restore_options=restore_options,
+            actor_user_id=actor_user_id,
+        )
 
     # Sync bot_settings scope.
     bot_settings_root = paths.BOT_SETTINGS_DIR
@@ -787,6 +1036,8 @@ def apply_backup_payload(payload: dict[str, Any]) -> None:
     # Backup без картинок (не влезли в 20 МБ) не должен стирать картинки, которые уже есть в боте
     keep_images = backup_images_excluded(payload) > 0
     for rel_path in sorted(existing_bot_files - target_bot_files):
+        if rel_path == _CONFIG_REL_PATH:
+            continue
         if keep_images and _is_chat_image(rel_path):
             continue
         _safe_remove_file(_resolve_path_inside_root(bot_settings_root, rel_path))

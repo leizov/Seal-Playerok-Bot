@@ -6,8 +6,10 @@ from aiogram import F, Router, types
 from aiogram.fsm.context import FSMContext
 
 from core.config_backup import (
+    BackupRestoreOptions,
     TELEGRAM_BOT_DOWNLOAD_LIMIT,
     format_backup_summary,
+    inspect_backup_transferable_sections,
     load_backup_payload,
     save_backup_payload_to_zip,
     validate_backup_payload,
@@ -34,6 +36,8 @@ async def _remove_pending_backup_from_state(state: FSMContext) -> None:
     await state.update_data(
         config_backup_pending_path=None,
         config_backup_pending_summary=None,
+        config_backup_restore_options=None,
+        config_backup_available_sections=None,
     )
 
 
@@ -67,22 +71,24 @@ async def handler_waiting_for_config_backup_file(message: types.Message, state: 
             "pending_restore_backup",
         )
         summary = format_backup_summary(payload)
+        available = inspect_backup_transferable_sections(payload)
+        # По умолчанию все 3 чувствительных блока НЕ переносятся (сохраняются текущие).
+        options = BackupRestoreOptions().to_dict()
 
         await _remove_pending_backup_from_state(state)
         await state.update_data(
             config_backup_pending_path=pending_path,
             config_backup_pending_summary=summary,
+            config_backup_restore_options=options,
+            config_backup_available_sections=available,
         )
         await state.set_state(states.ConfigBackupStates.waiting_for_restore_confirmation)
 
         await throw_float_message(
             state=state,
             message=message,
-            text=templ.config_backup_confirm_text(summary),
-            reply_markup=templ.confirm_kb(
-                confirm_cb=templ.CONFIG_BACKUP_CONFIRM_CB,
-                cancel_cb=templ.CONFIG_BACKUP_CANCEL_CB,
-            ),
+            text=templ.config_backup_confirm_text(summary, options, available),
+            reply_markup=templ.config_backup_confirm_kb(options, available),
         )
     except Exception as e:
         await throw_float_message(
@@ -109,13 +115,12 @@ async def handler_waiting_for_config_backup_confirmation(message: types.Message,
     summary = data.get("config_backup_pending_summary")
     if not summary:
         summary = "Файл уже загружен и ожидает подтверждения."
+    options = data.get("config_backup_restore_options") or BackupRestoreOptions().to_dict()
+    available = data.get("config_backup_available_sections") or {}
 
     await throw_float_message(
         state=state,
         message=message,
-        text=templ.config_backup_confirm_text(summary),
-        reply_markup=templ.confirm_kb(
-            confirm_cb=templ.CONFIG_BACKUP_CONFIRM_CB,
-            cancel_cb=templ.CONFIG_BACKUP_CANCEL_CB,
-        ),
+        text=templ.config_backup_confirm_text(summary, options, available),
+        reply_markup=templ.config_backup_confirm_kb(options, available),
     )
