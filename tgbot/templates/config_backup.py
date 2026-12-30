@@ -1,4 +1,4 @@
-﻿from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from .. import callback_datas as calls
 
@@ -48,7 +48,7 @@ def config_backup_wait_file_text() -> str:
     return _join_lines(
         "📥 <b>Загрузка backup</b>",
         "",
-        "1. Отправьте сюда <b>.json</b> backup-файл.",
+        "1. Отправьте сюда <b>.zip</b> или <b>.json</b> backup-файл (поддерживается и <b>.json.gz</b>).",
         "2. Я проверю формат и покажу сводку.",
         "3. После подтверждения заменю данные.",
         "",
@@ -62,7 +62,7 @@ def config_backup_wait_file_error_text(error: str) -> str:
         "",
         f"<blockquote>{error}</blockquote>",
         "",
-        "📎 Отправьте корректный <b>.json</b> backup-файл.",
+        "📎 Отправьте корректный <b>.zip</b> или <b>.json</b> backup-файл.",
     )
 
 
@@ -93,6 +93,14 @@ def config_backup_export_caption(summary_html: str) -> str:
         summary_html,
         "",
         config_backup_warning_block(),
+    )
+
+
+def config_backup_extra_json_caption() -> str:
+    return _join_lines(
+        "📄 <b>JSON-копия backup</b>",
+        "",
+        "Исходный <code>.json</code> больше 20 МБ — для загрузки обратно через бота используйте <b>.zip</b> выше.",
     )
 
 

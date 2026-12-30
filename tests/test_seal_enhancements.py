@@ -1006,5 +1006,213 @@ class TestPluginZipUploadAndExport(unittest.TestCase):
             self.assertIn("tg_plug/", captured["texts"][-1])
 
 
+class TestConfigBackupZipAndDualExport(unittest.TestCase):
+    def _populate_fake_bot_dirs(self, base_dir):
+        from pathlib import Path
+        import json
+
+        settings_dir = Path(base_dir) / "bot_settings"
+        storage_dir = Path(base_dir) / "storage"
+        cache_dir = Path(base_dir) / "cache"
+        (settings_dir / "chat_images").mkdir(parents=True)
+        (storage_dir / "plugins" / "plug_a").mkdir(parents=True)
+        (storage_dir / "plugins" / "plug_empty").mkdir(parents=True)
+        cache_dir.mkdir(parents=True)
+
+        # config.json с machine-specific секцией telegram + обычные настройки
+        (settings_dir / "config.json").write_text(
+            json.dumps({
+                "telegram": {"api": {"token": "LOCAL_TG_TOKEN"}},
+                "playerok": {"api": {"api_key": "plk_secret"}},
+            }, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        # Достаточно большой повторяемый JSON, чтобы .json хорошо сжимался в .zip
+        (settings_dir / "auto_deliveries.json").write_text(
+            json.dumps([{"keyphrases": [f"item_{i}"], "message": "Hello " * 30} for i in range(60)]),
+            encoding="utf-8",
+        )
+        # Бинарная картинка (не сжимается как JPEG/PNG, в JSON раздувается на +33% base64)
+        fake_png = os.urandom(8192)
+        (settings_dir / "chat_images" / "banner.png").write_bytes(fake_png)
+        (storage_dir / "plugins" / "plug_a" / "state.json").write_text('{"ok": true}', encoding="utf-8")
+        return settings_dir, storage_dir, cache_dir, fake_png
+
+    def test_lossless_zip_roundtrip_cli_converter_and_multiformat_load(self):
+        import gzip
+        import io
+        import json
+        import zipfile
+        from pathlib import Path
+        from core import config_backup as cb
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_dir, storage_dir, cache_dir, fake_png = self._populate_fake_bot_dirs(tmp)
+            cfg_file = settings_dir / "config.json"
+
+            with patch.object(cb.paths, "BOT_SETTINGS_DIR", str(settings_dir)), \
+                 patch.object(cb.paths, "STORAGE_DIR", str(storage_dir)), \
+                 patch.object(cb.paths, "CACHE_DIR", str(cache_dir)), \
+                 patch.object(cb.paths, "CONFIG_FILE", str(cfg_file)):
+                payload = cb.create_backup_payload(include_images=True)
+                json_path = cb.save_backup_payload_to_file(payload, "test_json")
+                zip_path = cb.save_backup_payload_to_zip(payload, "test_zip")
+
+                json_bytes = Path(json_path).read_bytes()
+                zip_bytes = Path(zip_path).read_bytes()
+                # Нативный .zip заметно компактнее несжатого .json
+                self.assertLess(len(zip_bytes), len(json_bytes))
+
+                # 1. Загрузка из нативного v2 .zip -> байт-в-байт совпадает с оригиналом
+                loaded_zip = cb.load_backup_payload(zip_bytes)
+                self.assertTrue(cb.validate_backup_payload(loaded_zip)[0])
+                self.assertEqual(
+                    cb._decode_entry(loaded_zip["bot_settings"]["chat_images/banner.png"]),
+                    fake_png,
+                )
+                self.assertIn("plug_empty", loaded_zip["plugins_storage"])
+
+                # 2. Загрузка из .json.gz
+                gz_bytes = gzip.compress(json_bytes)
+                loaded_gz = cb.load_backup_payload(gz_bytes)
+                self.assertTrue(cb.validate_backup_payload(loaded_gz)[0])
+
+                # 3. Загрузка из вручную запакованного .zip с одним .json внутри
+                manual_buf = io.BytesIO()
+                with zipfile.ZipFile(manual_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                    zf.writestr("seal_config_backup_old.json", json_bytes)
+                loaded_manual_zip = cb.load_backup_payload(manual_buf.getvalue())
+                self.assertTrue(cb.validate_backup_payload(loaded_manual_zip)[0])
+
+                # 4. CLI-конвертер convert_backup_json_to_zip
+                out_zip, orig_sz, zip_sz = cb.convert_backup_json_to_zip(json_path)
+                self.assertEqual(orig_sz, len(json_bytes))
+                self.assertLess(zip_sz, orig_sz)
+                self.assertTrue(cb.validate_backup_payload(cb.load_backup_payload(Path(out_zip).read_bytes()))[0])
+
+                # 5. Применение из .zip восстанавливает все файлы и сохраняет локальную секцию telegram
+                (settings_dir / "chat_images" / "banner.png").unlink()
+                (settings_dir / "config.json").write_text(
+                    json.dumps({"telegram": {"api": {"token": "NEW_MACHINE_TG_TOKEN"}}}),
+                    encoding="utf-8",
+                )
+                cb.apply_backup_payload(loaded_zip)
+                self.assertEqual((settings_dir / "chat_images" / "banner.png").read_bytes(), fake_png)
+                restored_cfg = json.loads((settings_dir / "config.json").read_text(encoding="utf-8"))
+                self.assertEqual(restored_cfg["telegram"]["api"]["token"], "NEW_MACHINE_TG_TOKEN")
+                self.assertEqual(restored_cfg["playerok"]["api"]["api_key"], "plk_secret")
+
+                # 6. Защита от zip-slip в ZIP backup
+                evil_buf = io.BytesIO()
+                with zipfile.ZipFile(evil_buf, "w") as zf:
+                    zf.writestr("../escape.json", "{}")
+                with self.assertRaises(ValueError):
+                    cb.load_backup_payload(evil_buf.getvalue())
+
+    def test_dual_export_above_limit_and_telegram_handlers(self):
+        import asyncio
+        from pathlib import Path
+        from core import config_backup as cb
+        from tgbot.callback_handlers import config_backup as cb_handler
+        from tgbot.handlers import states_config_backup as scb
+        from tgbot import states
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_dir, storage_dir, cache_dir, _ = self._populate_fake_bot_dirs(tmp)
+            cfg_file = settings_dir / "config.json"
+
+            with patch.object(cb.paths, "BOT_SETTINGS_DIR", str(settings_dir)), \
+                 patch.object(cb.paths, "STORAGE_DIR", str(storage_dir)), \
+                 patch.object(cb.paths, "CACHE_DIR", str(cache_dir)), \
+                 patch.object(cb.paths, "CONFIG_FILE", str(cfg_file)):
+                # Случай 1: .json укладывается в лимит -> отдаётся только .json
+                res_small = cb.export_backup_files("small", limit=10 * 1024 * 1024)
+                try:
+                    self.assertFalse(res_small.primary_is_zip)
+                    self.assertTrue(res_small.primary_path.endswith(".json"))
+                    self.assertIsNone(res_small.extra_json_path)
+                finally:
+                    res_small.cleanup()
+
+                # Случай 2: .json > limit, но .zip (с картинками) <= limit -> отдаётся И .zip, И .json
+                res_both = cb.export_backup_files("both", limit=15000, upload_limit=10 * 1024 * 1024)
+                try:
+                    self.assertTrue(res_both.primary_is_zip)
+                    self.assertTrue(res_both.primary_path.endswith(".zip"))
+                    self.assertIsNotNone(res_both.extra_json_path)
+                    self.assertTrue(res_both.extra_json_path.endswith(".json"))
+                    self.assertEqual(cb.backup_images_excluded(res_both.primary_payload), 0)
+
+                    # Проверяем отправку обоих документов через _send_exported_backup
+                    sent_docs = []
+                    fake_msg = MagicMock()
+
+                    async def _ans_doc(**kwargs):
+                        sent_docs.append(kwargs)
+
+                    fake_msg.answer_document = _ans_doc
+                    asyncio.run(cb_handler._send_exported_backup(fake_msg, res_both))
+                    self.assertEqual(len(sent_docs), 2)
+
+                    # Проверяем приём этого же .zip в handler_waiting_for_config_backup_file
+                    zip_data = Path(res_both.primary_path).read_bytes()
+                    upload_msg = MagicMock()
+                    upload_msg.document = pytypes.SimpleNamespace(
+                        file_id="doc1",
+                        file_name="seal_config_backup.zip",
+                        file_size=len(zip_data),
+                    )
+
+                    async def _get_file(_fid):
+                        return pytypes.SimpleNamespace(file_path="remote/backup.zip")
+
+                    async def _dl(_fp):
+                        return zip_data
+
+                    upload_msg.bot.get_file = _get_file
+                    upload_msg.bot.download_file = _dl
+
+                    fake_state = MagicMock()
+                    st_box = {"data": {}, "state": None}
+
+                    async def _get_data():
+                        return dict(st_box["data"])
+
+                    async def _upd_data(**kw):
+                        st_box["data"].update(kw)
+
+                    async def _set_st(s):
+                        st_box["state"] = s
+
+                    async def _throw(**_kw):
+                        pass
+
+                    fake_state.get_data = _get_data
+                    fake_state.update_data = _upd_data
+                    fake_state.set_state = _set_st
+
+                    with patch.object(scb, "throw_float_message", side_effect=_throw):
+                        asyncio.run(scb.handler_waiting_for_config_backup_file(upload_msg, fake_state))
+
+                    self.assertIs(st_box["state"], states.ConfigBackupStates.waiting_for_restore_confirmation)
+                    pending = st_box["data"].get("config_backup_pending_path")
+                    self.assertTrue(pending and os.path.exists(pending))
+                    os.remove(pending)
+                finally:
+                    res_both.cleanup()
+                self.assertFalse(os.path.exists(res_both.primary_path))
+                self.assertFalse(os.path.exists(res_both.extra_json_path))
+
+                # Случай 3: даже .zip с картинками > limit -> .zip пересобирается без картинок, а .json тоже прикладывается
+                res_strip = cb.export_backup_files("strip", limit=4000, upload_limit=10 * 1024 * 1024)
+                try:
+                    self.assertTrue(res_strip.primary_is_zip)
+                    self.assertGreater(cb.backup_images_excluded(res_strip.primary_payload), 0)
+                    self.assertIsNotNone(res_strip.extra_json_path)
+                    self.assertTrue(res_strip.extra_json_path.endswith(".json"))
+                finally:
+                    res_strip.cleanup()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -9,7 +9,7 @@ from core.config_backup import (
     TELEGRAM_BOT_DOWNLOAD_LIMIT,
     format_backup_summary,
     load_backup_payload,
-    save_backup_payload_to_file,
+    save_backup_payload_to_zip,
     validate_backup_payload,
 )
 
@@ -19,6 +19,8 @@ from ..helpful import throw_float_message
 
 
 router = Router()
+
+_ALLOWED_BACKUP_EXTENSIONS = (".zip", ".json", ".json.gz", ".gz")
 
 
 async def _remove_pending_backup_from_state(state: FSMContext) -> None:
@@ -39,12 +41,13 @@ async def _remove_pending_backup_from_state(state: FSMContext) -> None:
 async def handler_waiting_for_config_backup_file(message: types.Message, state: FSMContext):
     try:
         file_name = message.document.file_name or ""
-        if not file_name.lower().endswith(".json"):
-            raise ValueError("Файл должен быть в формате .json")
+        if not file_name.lower().endswith(_ALLOWED_BACKUP_EXTENSIONS):
+            raise ValueError("Файл должен быть в формате .zip, .json или .json.gz")
         if (message.document.file_size or 0) > TELEGRAM_BOT_DOWNLOAD_LIMIT:
             raise ValueError(
                 "Файл больше 20 МБ — Telegram не даёт боту скачать такой файл. "
-                "Новые backup-файлы больше 20 МБ бот сохраняет без картинок для чатов."
+                "Сожмите .json в .zip (или используйте команду python -m core.config_backup <файл.json>) "
+                "и отправьте получившийся .zip."
             )
 
         file_info = await message.bot.get_file(message.document.file_id)
@@ -59,7 +62,7 @@ async def handler_waiting_for_config_backup_file(message: types.Message, state: 
         loop = asyncio.get_running_loop()
         pending_path = await loop.run_in_executor(
             None,
-            save_backup_payload_to_file,
+            save_backup_payload_to_zip,
             payload,
             "pending_restore_backup",
         )

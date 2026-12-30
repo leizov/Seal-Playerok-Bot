@@ -8,11 +8,12 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, FSInputFile
 
 from core.config_backup import (
+    BackupExportResult,
     TELEGRAM_BOT_DOWNLOAD_LIMIT,
     apply_backup_payload,
+    export_backup_files,
     format_backup_summary,
     load_backup_payload,
-    save_backup_within_limit,
     validate_backup_payload,
 )
 from settings import Settings as sett
@@ -26,14 +27,16 @@ router = Router()
 logger = logging.getLogger("seal.telegram.config_backup")
 
 
-def _backup_summary(payload: dict, backup_path: str) -> str:
+def _backup_summary(payload: dict, backup_path: str, *, is_zip: bool = False) -> str:
     """Сводка для подписи + предупреждение, если файл всё равно больше 20 МБ."""
     summary = format_backup_summary(payload)
     try:
-        too_big = os.path.getsize(backup_path) > TELEGRAM_BOT_DOWNLOAD_LIMIT
+        size_bytes = os.path.getsize(backup_path)
     except OSError:
-        too_big = False
-    if too_big:
+        size_bytes = 0
+    if is_zip:
+        summary += "\n🗜 Формат: <b>ZIP-архив</b> (для загрузки обратно в бота используйте именно этот файл)."
+    if size_bytes > TELEGRAM_BOT_DOWNLOAD_LIMIT:
         summary += (
             "\n⚠️ Файл больше 20 МБ даже без картинок — загрузить его обратно через бота "
             "не получится (ограничение Telegram)."
@@ -53,6 +56,39 @@ async def _remove_pending_backup_from_state(state: FSMContext) -> None:
         config_backup_pending_path=None,
         config_backup_pending_summary=None,
     )
+
+
+async def _send_exported_backup(
+    message,
+    exported: BackupExportResult,
+    *,
+    before_restore: bool = False,
+) -> None:
+    summary = _backup_summary(
+        exported.primary_payload,
+        exported.primary_path,
+        is_zip=exported.primary_is_zip,
+    )
+    caption = (
+        templ.config_backup_before_restore_caption(summary)
+        if before_restore
+        else templ.config_backup_export_caption(summary)
+    )
+    await message.answer_document(
+        document=FSInputFile(exported.primary_path, filename=os.path.basename(exported.primary_path)),
+        caption=caption,
+        parse_mode="HTML",
+    )
+
+    if exported.extra_json_path and os.path.exists(exported.extra_json_path):
+        try:
+            await message.answer_document(
+                document=FSInputFile(exported.extra_json_path, filename=os.path.basename(exported.extra_json_path)),
+                caption=templ.config_backup_extra_json_caption(),
+                parse_mode="HTML",
+            )
+        except Exception as extra_err:
+            logger.warning("Не удалось отправить дополнительный JSON backup: %s", extra_err)
 
 
 @router.callback_query(F.data == templ.CONFIG_BACKUP_MENU_CB)
@@ -76,7 +112,7 @@ async def callback_config_backup_export(callback: CallbackQuery, state: FSMConte
         return
 
     await state.set_state(None)
-    backup_path = None
+    exported: BackupExportResult | None = None
     try:
         await throw_float_message(
             state=state,
@@ -87,19 +123,14 @@ async def callback_config_backup_export(callback: CallbackQuery, state: FSMConte
         )
 
         loop = asyncio.get_running_loop()
-        # Больше 20 МБ с картинками — backup собирается без картинок (иначе его не загрузить обратно)
-        backup_path, payload = await loop.run_in_executor(None, save_backup_within_limit, "seal_config_backup")
-        summary = _backup_summary(payload, backup_path)
+        # Если .json > 20 МБ — дополнительно пакуется в .zip и отправляются оба файла (.zip + .json)
+        exported = await loop.run_in_executor(None, export_backup_files, "seal_config_backup")
 
         await callback.message.answer(
             text=templ.config_backup_warning_block(),
             parse_mode="HTML",
         )
-        await callback.message.answer_document(
-            document=FSInputFile(backup_path, filename=os.path.basename(backup_path)),
-            caption=templ.config_backup_export_caption(summary),
-            parse_mode="HTML",
-        )
+        await _send_exported_backup(callback.message, exported, before_restore=False)
 
         await throw_float_message(
             state=state,
@@ -116,11 +147,8 @@ async def callback_config_backup_export(callback: CallbackQuery, state: FSMConte
             reply_markup=templ.back_kb(templ.CONFIG_BACKUP_MENU_CB),
         )
     finally:
-        if backup_path and os.path.exists(backup_path):
-            try:
-                os.remove(backup_path)
-            except OSError:
-                pass
+        if exported is not None:
+            exported.cleanup()
 
 
 @router.callback_query(F.data == templ.CONFIG_BACKUP_IMPORT_CB)
@@ -177,7 +205,7 @@ async def callback_config_backup_import_confirm(callback: CallbackQuery, state: 
         )
         return
 
-    current_backup_path = None
+    exported: BackupExportResult | None = None
     try:
         with open(pending_path, "rb") as f:
             payload = load_backup_payload(f.read())
@@ -186,12 +214,11 @@ async def callback_config_backup_import_confirm(callback: CallbackQuery, state: 
             raise ValueError(validation_error)
 
         loop = asyncio.get_running_loop()
-        current_backup_path, current_payload = await loop.run_in_executor(
+        exported = await loop.run_in_executor(
             None,
-            save_backup_within_limit,
+            export_backup_files,
             "pre_restore_backup",
         )
-        current_summary = _backup_summary(current_payload, current_backup_path)
 
         await callback.message.answer(
             text=templ.config_backup_before_restore_text(),
@@ -199,11 +226,7 @@ async def callback_config_backup_import_confirm(callback: CallbackQuery, state: 
         )
 
         try:
-            await callback.message.answer_document(
-                document=FSInputFile(current_backup_path, filename=os.path.basename(current_backup_path)),
-                caption=templ.config_backup_before_restore_caption(current_summary),
-                parse_mode="HTML",
-            )
+            await _send_exported_backup(callback.message, exported, before_restore=True)
         except Exception as send_error:
             raise RuntimeError(
                 f"Не удалось отправить текущий backup. Замена отменена: {send_error}"
@@ -240,8 +263,5 @@ async def callback_config_backup_import_confirm(callback: CallbackQuery, state: 
             ),
         )
     finally:
-        if current_backup_path and os.path.exists(current_backup_path):
-            try:
-                os.remove(current_backup_path)
-            except OSError:
-                pass
+        if exported is not None:
+            exported.cleanup()

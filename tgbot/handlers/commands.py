@@ -18,7 +18,7 @@ from aiogram.types import FSInputFile
 
 from __init__ import SKIP_UPDATES
 import paths
-from core.config_backup import TELEGRAM_BOT_DOWNLOAD_LIMIT, format_backup_summary, save_backup_within_limit
+from core.config_backup import TELEGRAM_BOT_DOWNLOAD_LIMIT, export_backup_files, format_backup_summary
 from settings import Settings as sett
 from core.utils import restart as app_restart
 from updater import get_update_status, install_release_update
@@ -955,18 +955,20 @@ async def handler_update(message: types.Message, state: FSMContext):
         )
         return
 
-    backup_path = None
+    exported_backup = None
     try:
         await update_status_text("📦 Формирую backup перед обновлением...")
 
-        # Больше 20 МБ с картинками — backup собирается без картинок (иначе его не загрузить обратно)
-        backup_path, backup_payload = await loop.run_in_executor(
+        # Если .json > 20 МБ — дополнительно пакуется в .zip и отправляются оба файла (.zip + .json)
+        exported_backup = await loop.run_in_executor(
             None,
-            save_backup_within_limit,
+            export_backup_files,
             "seal_config_backup",
         )
-        backup_summary = format_backup_summary(backup_payload)
-        if os.path.getsize(backup_path) > TELEGRAM_BOT_DOWNLOAD_LIMIT:
+        backup_summary = format_backup_summary(exported_backup.primary_payload)
+        if exported_backup.primary_is_zip:
+            backup_summary += "\n🗜 Формат: <b>ZIP-архив</b> (для загрузки обратно в бота используйте именно этот файл)."
+        if os.path.getsize(exported_backup.primary_path) > TELEGRAM_BOT_DOWNLOAD_LIMIT:
             backup_summary += (
                 "\n⚠️ Файл больше 20 МБ даже без картинок — загрузить его обратно через бота "
                 "не получится (ограничение Telegram)."
@@ -977,10 +979,25 @@ async def handler_update(message: types.Message, state: FSMContext):
             parse_mode="HTML",
         )
         await message.answer_document(
-            document=FSInputFile(backup_path, filename=os.path.basename(backup_path)),
+            document=FSInputFile(
+                exported_backup.primary_path,
+                filename=os.path.basename(exported_backup.primary_path),
+            ),
             caption=templ.config_backup_export_caption(backup_summary),
             parse_mode="HTML",
         )
+        if exported_backup.extra_json_path and os.path.exists(exported_backup.extra_json_path):
+            try:
+                await message.answer_document(
+                    document=FSInputFile(
+                        exported_backup.extra_json_path,
+                        filename=os.path.basename(exported_backup.extra_json_path),
+                    ),
+                    caption=templ.config_backup_extra_json_caption(),
+                    parse_mode="HTML",
+                )
+            except Exception as extra_err:
+                logger.warning("Не удалось отправить дополнительный JSON backup перед обновлением: %s", extra_err)
     except Exception as e:
         logger.exception("Ошибка при подготовке/отправке backup перед обновлением: %s", e)
         await update_status_text(
@@ -989,11 +1006,8 @@ async def handler_update(message: types.Message, state: FSMContext):
             "Продолжаю установку обновления без backup."
         )
     finally:
-        if backup_path and os.path.exists(backup_path):
-            try:
-                os.remove(backup_path)
-            except OSError:
-                pass
+        if exported_backup is not None:
+            exported_backup.cleanup()
 
     try:
         await update_status_text(
