@@ -139,6 +139,9 @@ def product_stats_kb(rows: list[dict], page: int, sort: str, query: str = "") ->
     if h.get("status") == ps.HISTORY_ERROR and not ps.history_import_running():
         keyboard.append([InlineKeyboardButton(
             text="🔁 Продолжить загрузку", callback_data=calls.ProductStatsAction(action="history").pack())])
+    elif h.get("status") == ps.HISTORY_DONE and not ps.history_import_running():
+        keyboard.append([InlineKeyboardButton(
+            text="🔄 Пересчитать историю (с комиссией)", callback_data=calls.ProductStatsAction(action="reimport").pack())])
     keyboard.append([InlineKeyboardButton(text="⬅️ Назад", callback_data=calls.StatsNavigation(to="main").pack())])
     return InlineKeyboardMarkup(inline_keyboard=keyboard)
 
@@ -180,13 +183,13 @@ def product_card_text(s: dict) -> str:
     lines = [
         f"📦 <b>{escape(s['name'])}</b>",
         "",
-        "<b>Продажи:</b>",
+        "<b>Продажи (выручка с учётом комиссии Playerok):</b>",
         f"┣ 📦 Продано: <b>{_int(count)}</b> шт",
         f"┣ 💰 Выручка: <b>{_money(s['sum'])}</b>₽",
         f"┣ 🧾 Средний чек: <b>{_money(s['avg'])}</b>₽",
     ]
     if s["price_min"] is not None and s["price_max"] is not None and s["price_min"] != s["price_max"]:
-        lines.append(f"┣ 🏷 Цена: от <b>{_money(s['price_min'])}</b> до <b>{_money(s['price_max'])}</b>₽")
+        lines.append(f"┣ 🏷 Выручка за заказ: от <b>{_money(s['price_min'])}</b> до <b>{_money(s['price_max'])}</b>₽")
     if s["refund_count"]:
         pct = f"{s['refund_pct']:.1f}".replace(".", ",")
         lines.append(f"┗ ↩️ Возвраты: <b>{s['refund_count']}</b> на {_money(s['refund_sum'])}₽ ({pct}%)")
@@ -231,13 +234,17 @@ def product_card_text(s: dict) -> str:
     else:
         lines += ["", "⭐ Оценка: отзывов с оценкой пока нет"]
 
-    lines += ["", "<b>Поднятия ботом:</b>"]
+    lines += ["", "<b>Расходы и чистыми:</b>"]
+    if s.get("premium_sum"):
+        lines.append(f"┣ ⭐ Расходы на Премиум: <b>{_money(s['premium_sum'])}</b>₽")
+    else:
+        lines.append("┣ ⭐ Расходы на Премиум: <b>0</b>₽")
     if s["raise_count"]:
         times = _plural(s["raise_count"], "раз", "раза", "раз")
-        lines.append(f"┣ 📈 Потрачено: <b>{_money(s['raise_sum'])}</b>₽ за {s['raise_count']} {times}")
-        lines.append(f"┗ 💵 Выручка минус поднятия: <b>{_money(s['net'])}</b>₽")
+        lines.append(f"┣ 📈 Поднятия ботом: <b>{_money(s['raise_sum'])}</b>₽ за {s['raise_count']} {times}")
     else:
-        lines.append("┗ Бот ещё не тратил на поднятия этого товара")
+        lines.append("┣ 📈 Поднятия ботом: не было")
+    lines.append(f"┗ 💵 Чистыми (выручка − возвраты − Премиум − поднятия): <b>{_money(s['net'])}</b>₽")
 
     lines += [
         "",

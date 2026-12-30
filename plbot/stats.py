@@ -49,11 +49,16 @@ def _empty_day() -> dict[str, Any]:
         "refund_sum": 0.0,
         "reviews_count": 0,
         "raises_sum": 0.0,
+        "premium_sum": 0.0,
         "items": {},
         # Продажи по часам дня (МСК): "HH" -> [кол-во, сумма].
         "hours": {},
         # Траты на поднятия по часам: "HH" -> сумма.
         "raise_hours": {},
+        # Возвраты по часам: "HH" -> сумма.
+        "refund_hours": {},
+        # Траты на Премиум-статус (priorityPrice) по часам: "HH" -> сумма.
+        "premium_hours": {},
     }
 
 
@@ -74,6 +79,9 @@ class Stats:
     sales_month_sum: float
     refund_month_sum: float
     raises_month_sum: float
+    # Расходы на Премиум-статус проданных товаров (item.priorityPrice).
+    premium_total_sum: float = 0.0
+    premium_month_sum: float = 0.0
     # Дата начала ведения дневного журнала (до неё есть только агрегаты).
     daily_started_at: datetime | None = None
     # С какого момента продажи и поднятия пишутся по часам (для графика «за сегодня»).
@@ -98,6 +106,8 @@ _stats = Stats(
     sales_month_sum=0.0,
     refund_month_sum=0.0,
     raises_month_sum=0.0,
+    premium_total_sum=0.0,
+    premium_month_sum=0.0,
 )
 
 
@@ -117,11 +127,31 @@ def _month_key_now() -> str:
     return msk_now().strftime("%Y-%m")
 
 
+def _earliest_daily_dt(daily: dict[str, Any] | None) -> datetime | None:
+    if not isinstance(daily, dict) or not daily:
+        return None
+    earliest: date | None = None
+    for key in daily:
+        try:
+            d = date.fromisoformat(str(key)[:10])
+        except ValueError:
+            continue
+        if earliest is None or d < earliest:
+            earliest = d
+    if earliest is None:
+        return None
+    return datetime.combine(earliest, datetime.min.time())
+
+
 def ensure_month_window():
     """Проверяет границу месяца и сбрасывает только месячные счётчики."""
     with _lock:
+        earliest_dt = _earliest_daily_dt(_stats.daily)
         if _stats.daily_started_at is None:
-            _stats.daily_started_at = msk_now()
+            _stats.daily_started_at = earliest_dt or msk_now()
+        elif earliest_dt is not None and earliest_dt.date() < _stats.daily_started_at.date():
+            # Не допускаем, чтобы daily_started_at скрывал уже существующие дни в журнале
+            _stats.daily_started_at = earliest_dt
         if _stats.hours_started_at is None:
             _stats.hours_started_at = msk_now()
 
@@ -142,6 +172,7 @@ def ensure_month_window():
         _stats.sales_month_sum = 0.0
         _stats.refund_month_sum = 0.0
         _stats.raises_month_sum = 0.0
+        _stats.premium_month_sum = 0.0
 
 
 def _normalize_amount(value: Any) -> float:
@@ -178,24 +209,35 @@ def _prune_daily():
         if key < hours_cutoff and isinstance(day, dict):
             day.pop("hours", None)
             day.pop("raise_hours", None)
+            day.pop("refund_hours", None)
+            day.pop("premium_hours", None)
 
 
-def record_new_deal(amount: float, item_name: str | None = None):
+def record_new_deal(amount: float, item_name: str | None = None, premium_cost: float = 0.0):
     with _lock:
         ensure_month_window()
         val = _normalize_amount(amount)
+        prem = max(0.0, _normalize_amount(premium_cost))
         _stats.sales_total_count += 1
         _stats.sales_month_count += 1
         _stats.sales_total_sum = round(_stats.sales_total_sum + val, 2)
         _stats.sales_month_sum = round(_stats.sales_month_sum + val, 2)
+        if prem > 0:
+            _stats.premium_total_sum = round(_stats.premium_total_sum + prem, 2)
+            _stats.premium_month_sum = round(_stats.premium_month_sum + prem, 2)
 
         now = msk_now()
         day = _day(now.date().isoformat())
         day["sales_count"] += 1
         day["sales_sum"] = round(day["sales_sum"] + val, 2)
-        hour = day["hours"].setdefault(f"{now.hour:02d}", [0, 0.0])
+        hour_key = f"{now.hour:02d}"
+        hour = day["hours"].setdefault(hour_key, [0, 0.0])
         hour[0] = int(hour[0]) + 1
         hour[1] = round(float(hour[1]) + val, 2)
+        if prem > 0:
+            day["premium_sum"] = round(float(day.get("premium_sum", 0.0) or 0.0) + prem, 2)
+            prem_hours = day.setdefault("premium_hours", {})
+            prem_hours[hour_key] = round(float(prem_hours.get(hour_key, 0.0)) + prem, 2)
         name = str(item_name or "").strip()
         if name:
             item = day["items"].setdefault(name, {"count": 0, "sum": 0.0})
@@ -221,9 +263,13 @@ def record_refund(amount: float):
         _stats.refund_month_count += 1
         _stats.refund_total_sum = round(_stats.refund_total_sum + val, 2)
         _stats.refund_month_sum = round(_stats.refund_month_sum + val, 2)
-        day = _day()
+        now = msk_now()
+        day = _day(now.date().isoformat())
         day["refund_count"] += 1
         day["refund_sum"] = round(day["refund_sum"] + val, 2)
+        hour_key = f"{now.hour:02d}"
+        refund_hours = day.setdefault("refund_hours", {})
+        refund_hours[hour_key] = round(float(refund_hours.get(hour_key, 0.0)) + val, 2)
         save_stats()
 
 
@@ -268,12 +314,28 @@ def period_days(period: str, today: date | None = None) -> list[str]:
     return [(start + timedelta(days=i)).isoformat() for i in range(days)]
 
 
+def format_period_range(period: str, today: date | None = None) -> str:
+    """Человекочитаемый диапазон дат периода: «23.12 — 29.12.2026» или «29.12.2026»."""
+    if period not in ("today", "calweek", "week", "month"):
+        return ""
+    keys = period_days(period, today)
+    if not keys:
+        return ""
+    first = date.fromisoformat(keys[0])
+    last = date.fromisoformat(keys[-1])
+    if first == last:
+        return last.strftime("%d.%m.%Y")
+    if first.year == last.year:
+        return f"{first:%d.%m} — {last:%d.%m.%Y}"
+    return f"{first:%d.%m.%Y} — {last:%d.%m.%Y}"
+
+
 def summarize_days(keys: list[str]) -> dict[str, Any]:
     """Суммирует дневной журнал по указанным дням."""
     with _lock:
         result = _empty_day()
         items: dict[str, dict[str, Any]] = {}
-        best_day: tuple[str, float] | None = None
+        best_day: tuple[str, float, int] | None = None
         days_with_data = 0
         for key in keys:
             day = _stats.daily.get(key)
@@ -282,15 +344,16 @@ def summarize_days(keys: list[str]) -> dict[str, Any]:
             days_with_data += 1
             for field_name in ("sales_count", "refund_count", "reviews_count"):
                 result[field_name] += int(day.get(field_name, 0) or 0)
-            for field_name in ("sales_sum", "refund_sum", "raises_sum"):
+            for field_name in ("sales_sum", "refund_sum", "raises_sum", "premium_sum"):
                 result[field_name] = round(result[field_name] + _normalize_amount(day.get(field_name, 0.0)), 2)
             for name, data in (day.get("items") or {}).items():
                 agg = items.setdefault(name, {"count": 0, "sum": 0.0})
                 agg["count"] += int(data.get("count", 0) or 0)
                 agg["sum"] = round(agg["sum"] + _normalize_amount(data.get("sum", 0.0)), 2)
             day_sum = _normalize_amount(day.get("sales_sum", 0.0))
+            day_count = int(day.get("sales_count", 0) or 0)
             if day_sum > 0 and (best_day is None or day_sum > best_day[1]):
-                best_day = (key, day_sum)
+                best_day = (key, day_sum, day_count)
 
         top_item = None
         if items:
@@ -299,7 +362,12 @@ def summarize_days(keys: list[str]) -> dict[str, Any]:
             top_item = {"name": name, "count": data["count"], "sum": data["sum"]}
 
         result["items"] = items
-        result["best_day"] = {"date": best_day[0], "sum": best_day[1]} if best_day else None
+        result["best_day"] = (
+            {"date": best_day[0], "sum": best_day[1], "count": best_day[2]} if best_day else None
+        )
+        result["net_sum"] = round(
+            result["sales_sum"] - result["refund_sum"] - result["premium_sum"] - result["raises_sum"], 2
+        )
         result["top_item"] = top_item
         result["days_with_data"] = days_with_data
         return result
@@ -310,16 +378,18 @@ def _empty_point() -> dict[str, Any]:
 
 
 def _point(values: dict | None, raises_known: bool = True) -> dict[str, Any]:
-    """Точка графика: продажи, выручка, траты на поднятия и «чистыми» (None — данных нет)."""
+    """Точка графика: продажи, выручка (после комиссии), поднятия и «чистыми» (выручка − возвраты − Премиум − поднятия)."""
     values = values or {}
     count = int(values.get("count", 0) or 0)
     total = round(float(values.get("sum", 0.0) or 0.0), 2)
+    refunds = round(float(values.get("refunds", 0.0) or 0.0), 2)
+    premium = round(float(values.get("premium", 0.0) or 0.0), 2)
     raises = round(float(values.get("raises", 0.0) or 0.0), 2) if raises_known else None
     return {
         "count": count,
         "sum": total,
         "raises": raises,
-        "net": round(total - raises, 2) if raises is not None else None,
+        "net": round(total - refunds - premium - raises, 2) if raises is not None else None,
     }
 
 
@@ -342,7 +412,7 @@ def _pack(labels: list[str], points: list[dict], unit: str, first: str | None, l
 
 def series_by_days(day_values: dict[str, dict], keys: list[str], data_from: date | None = None,
                    raises_from: date | None = None) -> dict[str, Any]:
-    """Точки по дням. day_values: "YYYY-MM-DD" -> {count, sum, raises}."""
+    """Точки по дням. day_values: "YYYY-MM-DD" -> {count, sum, raises[, refunds, premium]}."""
     labels = [f"{key[8:10]}.{key[5:7]}" for key in keys]
     points = [_day_point(day_values, key, data_from, raises_from) for key in keys]
     return _pack(labels, points, "day", keys[0] if keys else None, keys[-1] if keys else None)
@@ -405,11 +475,16 @@ def chart_series(period: str) -> dict[str, Any]:
     with _lock:
         now = msk_now()
         today = now.date()
+        earliest_dt = _earliest_daily_dt(_stats.daily)
         daily_from = _stats.daily_started_at
+        if earliest_dt is not None and (daily_from is None or earliest_dt.date() < daily_from.date()):
+            daily_from = earliest_dt
         if period == "today":
             day = _stats.daily.get(today.isoformat()) or {}
             hours = day.get("hours") or {}
             raise_hours = day.get("raise_hours") or {}
+            refund_hours = day.get("refund_hours") or {}
+            premium_hours = day.get("premium_hours") or {}
             started = _stats.hours_started_at
             labels, points = [], []
             for h in range(now.hour + 1):
@@ -418,8 +493,13 @@ def chart_series(period: str) -> dict[str, Any]:
                     points.append(_empty_point())
                 else:
                     count, total = hours.get(f"{h:02d}", [0, 0.0])
-                    points.append(_point({"count": count, "sum": total,
-                                          "raises": raise_hours.get(f"{h:02d}", 0.0)}))
+                    points.append(_point({
+                        "count": count,
+                        "sum": total,
+                        "raises": raise_hours.get(f"{h:02d}", 0.0),
+                        "refunds": refund_hours.get(f"{h:02d}", 0.0),
+                        "premium": premium_hours.get(f"{h:02d}", 0.0),
+                    }))
                 labels.append(f"{h:02d}:00")
             series = _pack(labels, points, "hour", today.isoformat(), today.isoformat())
             series["data_from"] = started
@@ -431,6 +511,8 @@ def chart_series(period: str) -> dict[str, Any]:
                 "count": int(day.get("sales_count", 0) or 0),
                 "sum": _normalize_amount(day.get("sales_sum", 0.0)),
                 "raises": _normalize_amount(day.get("raises_sum", 0.0)),
+                "refunds": _normalize_amount(day.get("refund_sum", 0.0)),
+                "premium": _normalize_amount(day.get("premium_sum", 0.0)),
             }
             for key, day in _stats.daily.items() if isinstance(day, dict)
         }
@@ -478,6 +560,8 @@ def _from_legacy(data: dict[str, Any]) -> dict[str, Any]:
         "sales_month_sum": _normalize_amount(data.get("sales_month_sum", 0.0)),
         "refund_month_sum": _normalize_amount(data.get("refund_month_sum", 0.0)),
         "raises_month_sum": _normalize_amount(data.get("raises_month_sum", 0.0)),
+        "premium_total_sum": _normalize_amount(data.get("premium_total_sum", 0.0)),
+        "premium_month_sum": _normalize_amount(data.get("premium_month_sum", 0.0)),
         "daily_started_at": data.get("daily_started_at"),
         "hours_started_at": data.get("hours_started_at"),
         "daily": daily if isinstance(daily, dict) else {},

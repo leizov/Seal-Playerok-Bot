@@ -3,7 +3,6 @@ import re
 import sys
 import ctypes
 import logging
-import pkg_resources
 import subprocess
 import requests
 import random
@@ -15,6 +14,7 @@ from threading import Thread
 from logging import getLogger
 
 # Импорт путей из центрального модуля
+import bootstrap
 import paths
 
 
@@ -54,13 +54,17 @@ def restart():
         except Exception as e:
             logger.warning(f"Не удалось сохранить статистику по товарам перед перезапуском: {e}")
 
+        bootstrap.restore_console_mode()
+
         bot_entry = paths.get_path("bot.py")
         python = sys.executable
         os.chdir(paths.ROOT_DIR)
         if sys.platform == "win32":
             os.system("cls")
-            # На Windows execv иногда некорректно обрабатывает окружение запуска.
-            # Запускаем новый процесс явно и завершаем текущий.
+            if os.environ.get(bootstrap.SUPERVISED_ENV):
+                # Надзиратель в родительском процессе перезапустит бота в этом же окне консоли
+                os._exit(bootstrap.RESTART_CODE)
+            # Фолбэк без надзирателя: запускаем новый процесс явно и завершаем текущий.
             subprocess.Popen([python, bot_entry], cwd=paths.ROOT_DIR)
             os._exit(0)
         os.execv(python, [python, bot_entry])
@@ -159,11 +163,16 @@ def setup_logger(log_file: str = None, show_seal_art: bool = True, seal_variant:
     # if show_seal_art:
     #     _print_seal_art(1)
 
+    from core.text import SecretsFilter
+    secrets_filter = SecretsFilter()
+
     console_handler = logging.StreamHandler()
     console_handler.setFormatter(formatter)
     console_handler.setLevel(logging.INFO)
+    console_handler.addFilter(secrets_filter)
     file_handler = logging.FileHandler(log_file, encoding="utf-8")
     file_handler.setLevel(logging.DEBUG)
+    file_handler.addFilter(secrets_filter)
 
     class StripColorFormatter(logging.Formatter):
         ansi_escape = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
@@ -316,12 +325,17 @@ def setup_gradient_logger(log_file: str = "logs/latest.log", show_seal_art: bool
     if show_seal_art:
         _print_seal_art(seal_variant)
 
+    from core.text import SecretsFilter
+    secrets_filter = SecretsFilter()
+
     console_handler = logging.StreamHandler()
     console_handler.setFormatter(GradientFormatter())
     console_handler.setLevel(logging.INFO)
+    console_handler.addFilter(secrets_filter)
 
     file_handler = logging.FileHandler(log_file, encoding="utf-8")
     file_handler.setLevel(logging.DEBUG)
+    file_handler.addFilter(secrets_filter)
 
     class StripColorFormatter(logging.Formatter):
         ansi_escape = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
@@ -350,39 +364,25 @@ def setup_gradient_logger(log_file: str = "logs/latest.log", show_seal_art: bool
 
 def is_package_installed(requirement_string: str) -> bool:
     """
-    Проверяет, установлена ли библиотека.
+    Проверяет, установлена ли библиотека (через importlib.metadata без pkg_resources).
 
     :param requirement_string: Строка пакета из файла зависимостей.
     :type requirement_string: `str`
     """
-    try:
-        pkg_resources.require(requirement_string)
-        return True
-    except (pkg_resources.DistributionNotFound, pkg_resources.VersionConflict):
-        return False
+    return bootstrap.is_package_installed(requirement_string)
 
 
 def install_requirements(requirements_path: str):
     """
-    Устанавливает зависимости из файла.
+    Устанавливает зависимости из файла (без использования pkg_resources).
 
     :param requirements_path: Путь к файлу зависимостей.
     :type requirements_path: `str`
     """
     try:
-        if not os.path.exists(requirements_path):
+        if not requirements_path or not os.path.exists(requirements_path):
             return
-        with open(requirements_path, "r", encoding="utf-8") as f:
-            lines = f.readlines()
-        missing_packages = []
-        for line in lines:
-            pkg = line.strip()
-            if not pkg or pkg.startswith("#") or pkg.startswith("-"):
-                continue
-            if not is_package_installed(pkg):
-                missing_packages.append(pkg)
-        if missing_packages:
-            subprocess.check_call([sys.executable, "-m", "pip", "install", *missing_packages])
+        bootstrap.install_requirements(requirements_path)
     except Exception as e:
         logger.error(f"{Fore.LIGHTRED_EX}Не удалось установить зависимости из файла \"{requirements_path}\"{Fore.RESET}\n{e}")
 

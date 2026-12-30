@@ -76,6 +76,110 @@ def log_new_deal_kb(username: str, deal_id: str, chat_id: str = None):
     return kb
 
 
+def log_delivery_failed_kb(
+    record_id: int | None,
+    deal_id: str | None,
+    username: str | None = None,
+    chat_id: str | None = None,
+    can_retry: bool = True,
+) -> InlineKeyboardMarkup:
+    """Кнопки довыдачи в 1 клик под алертом о сбое авто-выдачи или пустом складе."""
+    rows: list[list[InlineKeyboardButton]] = []
+    if record_id:
+        action_row: list[InlineKeyboardButton] = []
+        if can_retry:
+            action_row.append(
+                InlineKeyboardButton(
+                    text="🔁 Повторить выдачу",
+                    callback_data=calls.DeliveryRetryAction(rec_id=int(record_id), action="retry").pack(),
+                )
+            )
+        action_row.append(
+            InlineKeyboardButton(
+                text="📦 Выдать вручную",
+                callback_data=calls.DeliveryRetryAction(rec_id=int(record_id), action="manual").pack(),
+            )
+        )
+        rows.append(action_row)
+
+    deal_row: list[InlineKeyboardButton] = []
+    if deal_id:
+        deal_row.append(
+            InlineKeyboardButton(
+                text="✅ Подтвердить сделку",
+                callback_data=calls.RememberDealId(de_id=str(deal_id), do="complete").pack(),
+            )
+        )
+    if username:
+        deal_row.append(
+            InlineKeyboardButton(
+                text="💬 Написать",
+                callback_data=calls.RememberUsername(name=str(username), do="send_mess").pack(),
+            )
+        )
+    if deal_row:
+        rows.append(deal_row)
+
+    nav_row: list[InlineKeyboardButton] = []
+    if chat_id:
+        nav_row.append(
+            InlineKeyboardButton(
+                text="📜 Чат",
+                callback_data=calls.ChatHistory(chat_id=str(chat_id)).pack(),
+            )
+        )
+    if deal_id:
+        nav_row.append(InlineKeyboardButton(text="🔗 Сделка", url=f"https://playerok.com/deal/{deal_id}/"))
+    if nav_row:
+        rows.append(nav_row)
+
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def delivery_done_kb(
+    deal_id: str | None,
+    username: str | None = None,
+    chat_id: str | None = None,
+    back_history_page: int = -1,
+) -> InlineKeyboardMarkup:
+    """Клавиатура после успешной 1-клик довыдачи — предлагает сразу подтвердить сделку."""
+    rows: list[list[InlineKeyboardButton]] = []
+    if deal_id:
+        rows.append([
+            InlineKeyboardButton(
+                text="✅ Подтвердить сделку",
+                callback_data=calls.RememberDealId(de_id=str(deal_id), do="complete").pack(),
+            )
+        ])
+    extra_row: list[InlineKeyboardButton] = []
+    if deal_id:
+        extra_row.append(
+            InlineKeyboardButton(
+                text="🧾 Сделка",
+                callback_data=calls.DealView(de_id=str(deal_id)).pack(),
+            )
+        )
+    if chat_id:
+        extra_row.append(
+            InlineKeyboardButton(
+                text="📜 Чат",
+                callback_data=calls.ChatHistory(chat_id=str(chat_id)).pack(),
+            )
+        )
+    if extra_row:
+        rows.append(extra_row)
+    if back_history_page >= 0:
+        rows.append([
+            InlineKeyboardButton(
+                text="⬅️ К истории выдач",
+                callback_data=calls.DeliveryHistoryPagination(page=back_history_page).pack(),
+            )
+        ])
+    else:
+        rows.append([InlineKeyboardButton(text="❌ Закрыть", callback_data="destroy")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 def deal_view_kb(
     username: str | None,
     deal_id: str,

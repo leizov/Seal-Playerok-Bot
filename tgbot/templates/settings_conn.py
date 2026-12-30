@@ -1,6 +1,7 @@
 import textwrap
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
+from core.text import display_proxy, esc
 from settings import Settings as sett
 
 from .. import callback_datas as calls
@@ -8,7 +9,8 @@ from .. import callback_datas as calls
 
 def settings_conn_text():
     config = sett.get("config")
-    proxy = config["playerok"]["api"]["proxy"] or "❌ Не задано"
+    proxy_raw = str(config["playerok"]["api"].get("proxy") or "").strip()
+    proxy = esc(display_proxy(proxy_raw)) if proxy_raw else "❌ Не задано"
     requests_timeout = config["playerok"]["api"]["requests_timeout"] or "❌ Не задано"
     listener_requests_delay = config["playerok"]["api"]["listener_requests_delay"] or "❌ Не задано"
     txt = textwrap.dedent(f"""
@@ -31,7 +33,8 @@ def settings_conn_text():
 
 def settings_conn_kb():
     config = sett.get("config")
-    proxy = config["playerok"]["api"]["proxy"] or "❌ Не задано"
+    proxy_raw = str(config["playerok"]["api"].get("proxy") or "").strip()
+    proxy = display_proxy(proxy_raw) if proxy_raw else "❌ Не задано"
     requests_timeout = config["playerok"]["api"]["requests_timeout"] or "❌ Не задано"
     listener_requests_delay = config["playerok"]["api"]["listener_requests_delay"] or "❌ Не задано"
     rows = [

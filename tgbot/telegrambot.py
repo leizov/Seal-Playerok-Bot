@@ -769,6 +769,9 @@ class TelegramBot:
     def _is_playerok_onboarding_required(config: dict | None) -> bool:
         cfg = config or {}
         api_cfg = cfg.get("playerok", {}).get("api", {})
+        api_key = str(api_cfg.get("api_key") or "").strip()
+        if api_key:
+            return False
         cookies = str(api_cfg.get("cookies") or "").strip()
         user_agent = str(api_cfg.get("user_agent") or "").strip()
         return not cookies or not user_agent
@@ -794,19 +797,16 @@ class TelegramBot:
         if self.is_playerok_recovery_dialog_active():
             return
 
+        from core.api_key_migration import seal_onboarding_prompt
+
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
-                [InlineKeyboardButton(text="📥 Отправить cookies", callback_data="playerok_recovery_open")],
+                [InlineKeyboardButton(text="🔑 Войти по API-ключу (рекомендуется)", callback_data="playerok_auth_enter_api_key")],
+                [InlineKeyboardButton(text="📥 Войти по cookies", callback_data="playerok_recovery_open")],
                 [InlineKeyboardButton(text="❌ Отмена", callback_data="playerok_recovery_cancel")],
             ]
         )
-        text = (
-            build_cookie_collection_instruction(
-                "⚠️ <b>Playerok пока не активирован</b>\n\n"
-                "Не хватает cookies и/или User-Agent для запуска аккаунта.\n"
-                "Нажмите кнопку ниже и отправьте cookies."
-            )
-        )
+        text = seal_onboarding_prompt()
 
         sent_any = False
         for user_id in signed_user_ids:
@@ -990,13 +990,49 @@ class TelegramBot:
         except Exception as e:
             logger.error(f"Ошибка при отправке уведомления о запуске: {e}")
 
+    async def _send_safe_html(
+        self,
+        chat_id: int | str,
+        text: str,
+        kb: InlineKeyboardMarkup | None = None,
+    ) -> None:
+        from core.text import plain_text
+
+        safe_text = text if len(text) <= 4096 else text[:4090] + "…"
+        try:
+            await self.bot.send_message(
+                chat_id=chat_id,
+                text=safe_text,
+                reply_markup=kb,
+                parse_mode="HTML",
+            )
+            return
+        except TelegramAPIError as e:
+            err_l = str(e).lower()
+            if (
+                "can't parse entities" not in err_l
+                and "message is too long" not in err_l
+                and "bad request" not in err_l
+            ):
+                raise
+            fallback = plain_text(text)
+            if len(fallback) > 4096:
+                fallback = fallback[:4090] + "…"
+            logger.warning(f"Telegram не принял HTML для чата {chat_id} ({e}) — отправляю простым текстом")
+            await self.bot.send_message(
+                chat_id=chat_id,
+                text=fallback,
+                reply_markup=kb,
+                parse_mode=None,
+            )
+
     async def log_event(self, text: str, kb: InlineKeyboardMarkup | None = None):
         """
         Логирует событие в чат TG бота.
-                
+
         :param text: Текст лога.
         :type text: `str`
-                
+
         :param kb: Клавиатура с кнопками.
         :type kb: `aiogram.types.InlineKeyboardMarkup` or `None`
         """
@@ -1008,12 +1044,7 @@ class TelegramBot:
                 logger.info(f"Отправка уведомления {len(signed_users)} пользователям: {signed_users}")
                 for user_id in signed_users:
                     try:
-                        await self.bot.send_message(
-                            chat_id=user_id, 
-                            text=text, 
-                            reply_markup=kb, 
-                            parse_mode="HTML"
-                        )
+                        await self._send_safe_html(chat_id=user_id, text=text, kb=kb)
                         logger.info(f"Уведомление успешно отправлено пользователю {user_id}")
                     except TelegramForbiddenError:
                         logger.warning(f"Не удалось отправить уведомление пользователю {user_id}: бот заблокирован")
@@ -1022,11 +1053,10 @@ class TelegramBot:
             else:
                 logger.info(f"Отправка уведомления в чат {chat_id}")
                 try:
-                    await self.bot.send_message(
-                        chat_id=chat_id, 
-                        text=f'{text}\n<span class="tg-spoiler">Переключите чат логов на чат с ботом, чтобы отображалась меню с действиями</span>', 
-                        reply_markup=None, 
-                        parse_mode="HTML"
+                    await self._send_safe_html(
+                        chat_id=chat_id,
+                        text=f'{text}\n<span class="tg-spoiler">Переключите чат логов на чат с ботом, чтобы отображалась меню с действиями</span>',
+                        kb=None,
                     )
                     logger.info(f"Уведомление успешно отправлено в чат {chat_id}")
                 except TelegramForbiddenError:

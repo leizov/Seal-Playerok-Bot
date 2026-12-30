@@ -3,54 +3,22 @@ import sys
 import os
 import subprocess
 import shlex
-def _early_install_requirements():
-    """Устанавливает зависимости ДО импорта внешних модулей."""
-    requirements_path = "requirements.txt"
-    if not os.path.exists(requirements_path):
-        return
 
-    try:
-        import pkg_resources
-    except ImportError:
-        # setuptools не установлен - устанавливаем все
-        print("[*] Установка зависимостей...")
-        subprocess.check_call(
-            [sys.executable, "-m", "pip", "install", "-r", requirements_path, "-q"],
-            stdout=subprocess.DEVNULL if os.name != 'nt' else None
-        )
-        return
+import bootstrap
 
-    # Проверяем каждый пакет
-    missing = []
-    pip_options = []
-    with open(requirements_path, "r", encoding="utf-8") as f:
-        for line in f:
-            pkg = line.strip()
-            if not pkg or pkg.startswith("#"):
-                continue
-            if pkg.startswith("-"):
-                pip_options.extend(shlex.split(pkg))
-                continue
-            try:
-                pkg_resources.require(pkg)
-            except (pkg_resources.DistributionNotFound, pkg_resources.VersionConflict):
-                missing.append(pkg)
-
-    if missing:
-        print(f"[*] Установка недостающих пакетов: {', '.join(missing)}")
-        subprocess.check_call([sys.executable, "-m", "pip", "install", *pip_options, *missing, "-q"])
-        # Перезагружаем pkg_resources после установки
-        import importlib
-        importlib.reload(pkg_resources)
-
-# _early_install_requirements()
-
-
-# Принудительная UTF-8 кодировка на Windows
+# Принудительная UTF-8 кодировка и защита от зависания QuickEdit на Windows
 if sys.platform == 'win32':
     os.system('chcp 65001 >nul 2>&1')
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
     sys.stderr.reconfigure(encoding='utf-8', errors='replace')
+    bootstrap.disable_windows_quick_edit()
+    if __name__ == "__main__":
+        _supervisor_exit = bootstrap.supervise()
+        if _supervisor_exit is not None:
+            sys.exit(_supervisor_exit)
+
+if __name__ == "__main__":
+    bootstrap.ensure_requirements()
 
 
 # ТОЧНАЯ версия Python для совместимости с плагинами
@@ -328,6 +296,7 @@ def check_and_configure_config():
     def is_pl_account_working() -> bool:
         try:
             Account(
+                api_key=config["playerok"]["api"].get("api_key", ""),
                 token=config["playerok"]["api"]["token"],
                 cookies=config["playerok"]["api"].get("cookies", ""),
                 user_agent=config["playerok"]["api"]["user_agent"],
@@ -341,6 +310,7 @@ def check_and_configure_config():
     def is_pl_account_banned() -> bool:
         try:
             acc = Account(
+                api_key=config["playerok"]["api"].get("api_key", ""),
                 token=config["playerok"]["api"]["token"],
                 cookies=config["playerok"]["api"].get("cookies", ""),
                 user_agent=config["playerok"]["api"]["user_agent"],

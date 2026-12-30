@@ -4,7 +4,7 @@ from html import escape
 
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
-from plbot.stats import get_stats, period_days, summarize_days
+from plbot.stats import format_period_range, get_stats, period_days, summarize_days
 
 from .. import callback_datas as calls
 
@@ -43,7 +43,7 @@ def _get_balance_info() -> tuple[str, str]:
 
 _PERIOD_TITLES = {
     "today": "За сегодня",
-    "calweek": "За неделю",
+    "calweek": "С понедельника",
     "week": "За 7 дней",
     "month": "За месяц",
     "all": "За всё время",
@@ -77,8 +77,10 @@ def _journal_lines(summary: dict, period: str, stats) -> str:
     best_day = summary.get("best_day")
     label = "Лучший день месяца" if period == "month" else "Лучший день"
     if best_day:
+        best_count = best_day.get("count")
+        count_part = f" (<b>{int(best_count)}</b> шт)" if best_count else ""
         lines.append(
-            f"🏆 {label}: <b>{_money(best_day['sum'])}</b>₽\n"
+            f"🏆 {label}: <b>{_money(best_day['sum'])}</b>₽{count_part}\n"
             f"<blockquote>{_fmt_day(best_day['date'])}</blockquote>"
         )
     else:
@@ -117,32 +119,56 @@ def stats_text(period: str = "all"):
         pass
 
     if period in ("today", "week", "calweek"):
-        summary = summarize_days(period_days(period))
+        keys = period_days(period)
+        summary = summarize_days(keys)
         sales_count = summary["sales_count"]
         refund_count = summary["refund_count"]
         reviews_count = summary["reviews_count"]
         sales_sum = summary["sales_sum"]
         refund_sum = summary["refund_sum"]
         raises_sum = summary["raises_sum"]
+        premium_sum = summary["premium_sum"]
     elif period == "month":
         # Счётчики месяца — из агрегатов (они велись и до дневного журнала).
-        summary = summarize_days(period_days("month"))
+        keys = period_days("month")
+        summary = summarize_days(keys)
         sales_count = getattr(stats, "sales_month_count", 0)
         refund_count = getattr(stats, "refund_month_count", 0)
         reviews_count = getattr(stats, "reviews_month_count", 0)
         sales_sum = getattr(stats, "sales_month_sum", 0.0)
         refund_sum = getattr(stats, "refund_month_sum", 0.0)
         raises_sum = getattr(stats, "raises_month_sum", 0.0)
+        premium_sum = getattr(stats, "premium_month_sum", 0.0)
     else:
-        summary = summarize_days(sorted((getattr(stats, "daily", None) or {}).keys()))
+        keys = sorted((getattr(stats, "daily", None) or {}).keys())
+        summary = summarize_days(keys)
         sales_count = getattr(stats, "sales_total_count", 0)
         refund_count = getattr(stats, "refund_total_count", 0)
         reviews_count = getattr(stats, "reviews_total_count", 0)
         sales_sum = getattr(stats, "sales_total_sum", 0.0)
         refund_sum = getattr(stats, "refund_total_sum", 0.0)
         raises_sum = getattr(stats, "raises_total_sum", 0.0)
+        premium_sum = getattr(stats, "premium_total_sum", 0.0)
 
+    net_sum = round(
+        float(sales_sum or 0.0)
+        - float(refund_sum or 0.0)
+        - float(premium_sum or 0.0)
+        - float(raises_sum or 0.0),
+        2,
+    )
     balance_total, balance_available = _get_balance_info()
+
+    period_span = format_period_range(period)
+    if period == "today":
+        mode_suffix = f" ({period_span}, с 00:00 МСК)" if period_span else " (с 00:00 МСК)"
+    elif period == "calweek":
+        days_cnt = len(keys)
+        mode_suffix = f" ({period_span}, {days_cnt} дн.)" if period_span else ""
+    elif period_span:
+        mode_suffix = f" ({period_span})"
+    else:
+        mode_suffix = ""
 
     txt = textwrap.dedent(
         f"""
@@ -151,7 +177,7 @@ def stats_text(period: str = "all"):
         📅 Дата первого запуска: <b>{launch_time}</b>
         🗓️ Начало текущего месяца: <b>{month_started}</b>
 
-        <b>Режим:</b> {_PERIOD_TITLES[period]}{" (с 00:00 МСК)" if period == "today" else ""}
+        <b>Режим:</b> {_PERIOD_TITLES[period]}{mode_suffix}
 
         <b>Баланс:</b>
         ┣ 💰 Всего: <b>{balance_total}</b>₽
@@ -164,10 +190,12 @@ def stats_text(period: str = "all"):
         <b>Отзывы:</b>
         ┗ 💬 Получено: <b>{reviews_count}</b>
 
-        <b>Суммы:</b>
-        ┣ 💰 Продажи: <b>{_money(sales_sum)}</b>₽
+        <b>Суммы (с учётом комиссии Playerok):</b>
+        ┣ 💰 Выручка: <b>{_money(sales_sum)}</b>₽
         ┣ ↩️ Возвраты: <b>{_money(refund_sum)}</b>₽
-        ┗ 📈 Поднятия/восстановления: <b>{_money(raises_sum)}</b>₽
+        ┣ ⭐ Расходы на Премиум: <b>{_money(premium_sum)}</b>₽
+        ┣ 📈 Поднятия/восстановления: <b>{_money(raises_sum)}</b>₽
+        ┗ 💵 Чистыми: <b>{_money(net_sum)}</b>₽
         """
     ).strip("\n")
 

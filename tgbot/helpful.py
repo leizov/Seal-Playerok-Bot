@@ -1,11 +1,60 @@
+from contextlib import contextmanager
 import html
 import random
+from threading import Lock
 
 from aiogram.fsm.context import FSMContext
 from aiogram.types import InlineKeyboardMarkup, Message, CallbackQuery
 from aiogram.exceptions import TelegramAPIError
 
+from core.text import esc, plain_text, safe_error
 from . import templates as templ
+
+
+_IN_FLIGHT_ACTIONS: set[str] = set()
+_IN_FLIGHT_LOCK = Lock()
+
+
+def try_acquire_action(key: str) -> bool:
+    """Атомарно помечает действие как выполняющееся. Возвращает False при повторном клике."""
+    clean = str(key or "").strip()
+    if not clean:
+        return True
+    with _IN_FLIGHT_LOCK:
+        if clean in _IN_FLIGHT_ACTIONS:
+            return False
+        _IN_FLIGHT_ACTIONS.add(clean)
+        return True
+
+
+def release_action(key: str) -> None:
+    """Снимает блокировку выполняющегося действия."""
+    clean = str(key or "").strip()
+    if not clean:
+        return
+    with _IN_FLIGHT_LOCK:
+        _IN_FLIGHT_ACTIONS.discard(clean)
+
+
+@contextmanager
+def action_guard(key: str):
+    """Контекстный менеджер защиты от двойного клика: yield True если слот захвачен."""
+    acquired = try_acquire_action(key)
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            release_action(key)
+
+
+def _is_html_parse_error(err: Exception) -> bool:
+    msg = (getattr(err, "message", None) or str(err)).lower()
+    return (
+        "can't parse entities" in msg
+        or "unsupported start tag" in msg
+        or "unclosed start tag" in msg
+        or "can't find end tag" in msg
+    )
 
 
 _RANDOM_USER_AGENTS = (
@@ -163,7 +212,19 @@ async def throw_float_message(state: FSMContext, message: Message, text: str,
                     )
                 except TelegramAPIError as e:
                     err_msg = (getattr(e, "message", None) or str(e)).lower()
-                    if (
+                    if _is_html_parse_error(e):
+                        try:
+                            mess = await bot.edit_message_text(
+                                text=plain_text(text)[:4096],
+                                reply_markup=reply_markup,
+                                chat_id=target_chat_id,
+                                message_id=accent_message_id,
+                                parse_mode=None,
+                            )
+                        except TelegramAPIError as e_plain:
+                            if "message is not modified" not in str(e_plain).lower():
+                                accent_message_id = None
+                    elif (
                         "message to edit not found" in err_msg
                         or "message can't be edited" in err_msg
                         or "there is no text in the message to edit" in err_msg
@@ -193,19 +254,31 @@ async def throw_float_message(state: FSMContext, message: Message, text: str,
             except TelegramAPIError:
                 pass
         if (accent_message_id is None or new_mess_cond or send) and target_chat_id is not None:
-            mess = await bot.send_message(
-                chat_id=target_chat_id, 
-                text=text, 
-                reply_markup=reply_markup, 
-                parse_mode="HTML"
-            )
+            try:
+                mess = await bot.send_message(
+                    chat_id=target_chat_id, 
+                    text=text, 
+                    reply_markup=reply_markup, 
+                    parse_mode="HTML"
+                )
+            except TelegramAPIError as e:
+                if _is_html_parse_error(e):
+                    mess = await bot.send_message(
+                        chat_id=target_chat_id,
+                        text=plain_text(text)[:4096],
+                        reply_markup=reply_markup,
+                        parse_mode=None,
+                    )
+                else:
+                    raise
     except Exception as e:
+        safe_err_html = templ.error_text(esc(safe_error(e)))
         try:
             if bot is not None and accent_message_id is not None and target_chat_id is not None:
                 mess = await bot.edit_message_text(
                     chat_id=target_chat_id,
                     reply_markup=templ.destroy_kb(),
-                    text=templ.error_text(e),
+                    text=safe_err_html,
                     message_id=accent_message_id,
                     parse_mode="HTML"
                 )
@@ -213,7 +286,7 @@ async def throw_float_message(state: FSMContext, message: Message, text: str,
                 mess = await bot.send_message(
                     chat_id=target_chat_id,
                     reply_markup=templ.destroy_kb(),
-                    text=templ.error_text(e),
+                    text=safe_err_html,
                     parse_mode="HTML"
                 )
         except Exception as e2:
@@ -221,7 +294,7 @@ async def throw_float_message(state: FSMContext, message: Message, text: str,
                 mess = await bot.send_message(
                     chat_id=target_chat_id,
                     reply_markup=templ.destroy_kb(),
-                    text=templ.error_text(e2),
+                    text=templ.error_text(esc(safe_error(e2))),
                     parse_mode="HTML"
                 )
     finally:

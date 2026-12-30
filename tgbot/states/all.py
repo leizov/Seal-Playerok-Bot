@@ -5,6 +5,7 @@ from .quick_replies import QuickReplyStates
 class SystemStates(StatesGroup):
     waiting_for_password = State()
     waiting_for_playerok_auth_cookies = State()
+    waiting_for_playerok_auth_api_key = State()
     waiting_for_playerok_auth_choose_user_agent = State()
     waiting_for_playerok_auth_user_agent = State()
     waiting_for_playerok_auth_proxy = State()
@@ -12,6 +13,7 @@ class SystemStates(StatesGroup):
 
 class ActionsStates(StatesGroup):
     waiting_for_message_text = State()
+    waiting_for_manual_delivery = State()
 
 
 class ItemsStates(StatesGroup):
@@ -25,6 +27,7 @@ class WithdrawStates(StatesGroup):
 
 
 class SettingsStates(StatesGroup):
+    waiting_for_api_key = State()
     waiting_for_token = State()
     waiting_for_user_agent = State()
 

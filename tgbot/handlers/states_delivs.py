@@ -7,6 +7,7 @@ from core.auto_deliveries import (
     AUTO_DELIVERY_KIND_MULTI,
     AUTO_DELIVERY_KIND_STATIC,
     DEFAULT_MULTI_FORMAT,
+    find_multi_delivery_conflict,
     normalize_auto_deliveries,
     parse_delivery_items_text,
     validate_multi_format,
@@ -139,6 +140,15 @@ async def handler_waiting_for_new_auto_delivery_keyphrases(message: types.Messag
 
         data = await state.get_data()
         new_kind = data.get("new_auto_delivery_kind") or AUTO_DELIVERY_KIND_STATIC
+        if new_kind == AUTO_DELIVERY_KIND_MULTI:
+            conflict = find_multi_delivery_conflict(sett.get("auto_deliveries") or [], keyphrases)
+            if conflict is not None:
+                _, (new_p, old_p) = conflict
+                raise Exception(
+                    f"❌ На один товар может быть только одна активная мультивыдача.\n"
+                    f"Фраза <code>{escape(new_p)}</code> пересекается с уже включённой мультивыдачей "
+                    f"(<code>{escape(old_p)}</code>)."
+                )
         await state.update_data(new_auto_delivery_keyphrases=keyphrases)
 
         if new_kind == AUTO_DELIVERY_KIND_MULTI:
@@ -254,17 +264,24 @@ async def handler_waiting_for_auto_delivery_format(message: types.Message, state
         fmt = validate_multi_format(message.text)
 
         data = await state.get_data()
-        auto_deliveries = normalize_auto_deliveries(sett.get("auto_deliveries") or [])
-        auto_delivery_index = _resolve_delivery_index(data, auto_deliveries)
-        auto_delivery = auto_deliveries[auto_delivery_index]
-        if auto_delivery.get("kind") != AUTO_DELIVERY_KIND_MULTI:
-            raise Exception("❌ Формат выдачи настраивается только для мультивыдачи")
+        result_box: dict = {}
 
-        auto_delivery["format"] = fmt
-        sett.set("auto_deliveries", auto_deliveries)
+        def _edit_fmt(current_raw):
+            auto_deliveries = normalize_auto_deliveries(current_raw or [])
+            idx = _resolve_delivery_index(data, auto_deliveries)
+            auto_delivery = auto_deliveries[idx]
+            if auto_delivery.get("kind") != AUTO_DELIVERY_KIND_MULTI:
+                raise Exception("❌ Формат выдачи настраивается только для мультивыдачи")
+            auto_delivery["format"] = fmt
+            result_box["index"] = idx
+            result_box["items"] = list(auto_delivery.get("items", []))
+            return auto_deliveries
+
+        sett.edit("auto_deliveries", _edit_fmt)
         await state.set_state(None)
 
-        items = auto_delivery.get("items", [])
+        auto_delivery_index = result_box["index"]
+        items = result_box["items"]
         await throw_float_message(
             state=state,
             message=message,
@@ -292,14 +309,30 @@ async def handler_waiting_for_auto_delivery_keyphrases(message: types.Message, s
             raise Exception("❌ Укажите хотя бы одну ключевую фразу")
 
         data = await state.get_data()
-        auto_deliveries = normalize_auto_deliveries(sett.get("auto_deliveries") or [])
-        auto_delivery_index = _resolve_delivery_index(data, auto_deliveries)
+        result_box: dict = {}
 
-        auto_deliveries[auto_delivery_index]["keyphrases"] = keyphrases
-        sett.set("auto_deliveries", auto_deliveries)
+        def _edit_keyphrases(current_raw):
+            auto_deliveries = normalize_auto_deliveries(current_raw or [])
+            idx = _resolve_delivery_index(data, auto_deliveries)
+            target = auto_deliveries[idx]
+            if target.get("kind") == AUTO_DELIVERY_KIND_MULTI and target.get("enabled", True):
+                conflict = find_multi_delivery_conflict(auto_deliveries, keyphrases, exclude_index=idx)
+                if conflict is not None:
+                    _, (new_p, old_p) = conflict
+                    raise Exception(
+                        f"❌ На один товар может быть только одна активная мультивыдача.\n"
+                        f"Фраза <code>{escape(new_p)}</code> пересекается с уже включённой мультивыдачей "
+                        f"(<code>{escape(old_p)}</code>)."
+                    )
+            target["keyphrases"] = keyphrases
+            result_box["index"] = idx
+            return auto_deliveries
+
+        sett.edit("auto_deliveries", _edit_keyphrases)
         await state.set_state(None)
 
-        keyphrases_text = "</code>, <code>".join(keyphrases)
+        auto_delivery_index = result_box["index"]
+        keyphrases_text = "</code>, <code>".join(escape(p) for p in keyphrases)
         await throw_float_message(
             state=state,
             message=message,
@@ -326,16 +359,21 @@ async def handler_waiting_for_auto_delivery_message(message: types.Message, stat
             raise Exception("❌ Слишком короткий текст")
 
         data = await state.get_data()
-        auto_deliveries = normalize_auto_deliveries(sett.get("auto_deliveries") or [])
-        auto_delivery_index = _resolve_delivery_index(data, auto_deliveries)
+        result_box: dict = {}
 
-        if auto_deliveries[auto_delivery_index].get("kind") == AUTO_DELIVERY_KIND_MULTI:
-            raise Exception("❌ Для мультивыдачи сообщение не редактируется")
+        def _edit_message(current_raw):
+            auto_deliveries = normalize_auto_deliveries(current_raw or [])
+            idx = _resolve_delivery_index(data, auto_deliveries)
+            if auto_deliveries[idx].get("kind") == AUTO_DELIVERY_KIND_MULTI:
+                raise Exception("❌ Для мультивыдачи сообщение не редактируется")
+            auto_deliveries[idx]["message"] = new_message.splitlines()
+            result_box["index"] = idx
+            return auto_deliveries
 
-        auto_deliveries[auto_delivery_index]["message"] = new_message.splitlines()
-        sett.set("auto_deliveries", auto_deliveries)
+        sett.edit("auto_deliveries", _edit_message)
         await state.set_state(None)
 
+        auto_delivery_index = result_box["index"]
         await throw_float_message(
             state=state,
             message=message,
@@ -361,24 +399,30 @@ async def handler_waiting_for_auto_delivery_add_items(message: types.Message, st
         new_items = await _extract_delivery_items(message)
 
         data = await state.get_data()
-        auto_deliveries = normalize_auto_deliveries(sett.get("auto_deliveries") or [])
-        auto_delivery_index = _resolve_delivery_index(data, auto_deliveries)
+        result_box: dict = {}
 
-        auto_delivery = auto_deliveries[auto_delivery_index]
-        if auto_delivery.get("kind") != AUTO_DELIVERY_KIND_MULTI:
-            raise Exception("❌ Добавление товаров доступно только для мультивыдачи")
+        def _add_items(current_raw):
+            auto_deliveries = normalize_auto_deliveries(current_raw or [])
+            idx = _resolve_delivery_index(data, auto_deliveries)
+            auto_delivery = auto_deliveries[idx]
+            if auto_delivery.get("kind") != AUTO_DELIVERY_KIND_MULTI:
+                raise Exception("❌ Добавление товаров доступно только для мультивыдачи")
+            auto_delivery.setdefault("items", [])
+            auto_delivery["items"].extend(new_items)
+            result_box["index"] = idx
+            result_box["remaining"] = len(auto_delivery["items"])
+            return auto_deliveries
 
-        auto_delivery.setdefault("items", [])
-        auto_delivery["items"].extend(new_items)
-        sett.set("auto_deliveries", auto_deliveries)
+        sett.edit("auto_deliveries", _add_items)
         await state.set_state(None)
 
+        auto_delivery_index = result_box["index"]
         await throw_float_message(
             state=state,
             message=message,
             text=templ.settings_deliv_page_float_text(
                 f"✅ Добавлено <b>{len(new_items)}</b> товаров.\n"
-                f"📦 Осталось: <code>{len(auto_delivery.get('items', []))}</code>"
+                f"📦 Осталось: <code>{result_box['remaining']}</code>"
             ),
             reply_markup=templ.back_kb(calls.AutoDeliveryPage(index=auto_delivery_index).pack()),
         )
@@ -398,18 +442,23 @@ async def handler_waiting_for_auto_delivery_replace_items(message: types.Message
         new_items = await _extract_delivery_items(message)
 
         data = await state.get_data()
-        auto_deliveries = normalize_auto_deliveries(sett.get("auto_deliveries") or [])
-        auto_delivery_index = _resolve_delivery_index(data, auto_deliveries)
+        result_box: dict = {}
 
-        auto_delivery = auto_deliveries[auto_delivery_index]
-        if auto_delivery.get("kind") != AUTO_DELIVERY_KIND_MULTI:
-            raise Exception("❌ Обновление товаров доступно только для мультивыдачи")
+        def _replace_items(current_raw):
+            auto_deliveries = normalize_auto_deliveries(current_raw or [])
+            idx = _resolve_delivery_index(data, auto_deliveries)
+            auto_delivery = auto_deliveries[idx]
+            if auto_delivery.get("kind") != AUTO_DELIVERY_KIND_MULTI:
+                raise Exception("❌ Обновление товаров доступно только для мультивыдачи")
+            auto_delivery["items"] = list(new_items)
+            auto_delivery["issued_current_batch"] = 0
+            result_box["index"] = idx
+            return auto_deliveries
 
-        auto_delivery["items"] = new_items
-        auto_delivery["issued_current_batch"] = 0
-        sett.set("auto_deliveries", auto_deliveries)
+        sett.edit("auto_deliveries", _replace_items)
         await state.set_state(None)
 
+        auto_delivery_index = result_box["index"]
         await throw_float_message(
             state=state,
             message=message,

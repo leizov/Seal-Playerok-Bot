@@ -31,6 +31,7 @@ CONFIG = SettingsFile(
         "activation_code": "",  # Код активации из бота @SealPlayerokBot
         "playerok": {
             "api": {
+                "api_key": "",
                 "token": "",
                 "cookies": "",
                 "user_id": "",
@@ -336,10 +337,48 @@ def restore_config(config: dict, default: dict):
 
 # Один процесс пишет и читает настройки из разных потоков (Telegram, рефрешер, слушатель).
 _io_lock = threading.RLock()
+_path_locks_guard = threading.Lock()
+_path_locks: dict[str, threading.RLock] = {}
+_cache: dict[str, tuple[tuple[int, int, int], list | dict]] = {}
 _READ_ATTEMPTS = 5
 _READ_RETRY_DELAY = 0.2
 _REPLACE_ATTEMPTS = 10
 _REPLACE_RETRY_DELAY = 0.1
+
+
+def _norm_path(path: str) -> str:
+    return os.path.normcase(os.path.abspath(path))
+
+
+def _lock_for(path: str) -> threading.RLock:
+    key = _norm_path(path)
+    with _path_locks_guard:
+        lock = _path_locks.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _path_locks[key] = lock
+        return lock
+
+
+def _file_sig(path: str) -> tuple[int, int, int] | None:
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        return None
+
+
+def _cache_put(path: str, data: list | dict) -> None:
+    sig = _file_sig(path)
+    if sig is not None:
+        _cache[_norm_path(path)] = (sig, copy.deepcopy(data))
+
+
+def _cache_drop(path: str | None = None) -> None:
+    if path is None:
+        _cache.clear()
+    else:
+        _cache.pop(_norm_path(path), None)
 
 
 def _write_json_atomic(path: str, data: list | dict):
@@ -348,6 +387,8 @@ def _write_json_atomic(path: str, data: list | dict):
     читатель видит либо старый файл целиком, либо новый, но никогда не пустой.
     """
     folder_path = os.path.dirname(path) or "."
+    if folder_path and not os.path.exists(folder_path):
+        os.makedirs(folder_path, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(prefix=f".{os.path.basename(path)}.", suffix=".tmp", dir=folder_path)
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
@@ -384,9 +425,80 @@ def _backup_broken_file(path: str) -> str | None:
         return None
 
 
+def _load_json_locked(path: str, default: list | dict, need_restore: bool = True) -> list | dict:
+    """Внутреннее чтение с кэшем в памяти и автоподхватом ручных правок на диске."""
+    folder_path = os.path.dirname(path)
+    if folder_path and not os.path.exists(folder_path):
+        os.makedirs(folder_path, exist_ok=True)
+
+    key = _norm_path(path)
+    sig = _file_sig(path)
+    if sig is not None:
+        cached = _cache.get(key)
+        if cached is not None and cached[0] == sig:
+            return copy.deepcopy(cached[1])
+
+    if not os.path.exists(path):
+        config = copy.deepcopy(default)
+        try:
+            _write_json_atomic(path, config)
+            _cache_put(path, config)
+        except Exception as e:
+            logger.error(f"[get_json] Не удалось создать {path}: {e}")
+        return config
+
+    config = None
+    last_error: Exception | None = None
+    for _ in range(_READ_ATTEMPTS):
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                config = json.load(f)
+            last_error = None
+            break
+        except (OSError, ValueError) as e:
+            last_error = e
+            time.sleep(_READ_RETRY_DELAY)
+
+    if last_error is not None:
+        if isinstance(last_error, ValueError):
+            # Файл действительно испорчен: сначала копия, потом шаблон
+            backup_path = _backup_broken_file(path)
+            logger.error(
+                f"[get_json] Файл {path} повреждён ({last_error}). "
+                f"Копия: {backup_path or 'не удалось сохранить'}. Восстанавливаю стандартные значения."
+            )
+            config = copy.deepcopy(default)
+            try:
+                _write_json_atomic(path, config)
+                _cache_put(path, config)
+            except Exception as e:
+                logger.error(f"[get_json] Не удалось записать стандартные значения в {path}: {e}")
+            return config
+
+        # Файл есть, но временно не читается (права, блокировка) — возвращаем кэш, если он есть
+        cached = _cache.get(key)
+        if cached is not None:
+            logger.error(f"[get_json] Не удалось прочитать {path}: {last_error}. Использую данные из кэша.")
+            return copy.deepcopy(cached[1])
+        logger.error(f"[get_json] Не удалось прочитать {path}: {last_error}. Файл не изменён, использую стандартные значения.")
+        return copy.deepcopy(default)
+
+    if need_restore and isinstance(config, dict) and isinstance(default, dict):
+        new_config = restore_config(config, default)
+        if config != new_config:
+            config = new_config
+            try:
+                _write_json_atomic(path, config)
+            except Exception as e:
+                logger.error(f"[get_json] Не удалось дописать новые поля в {path}: {e}")
+
+    _cache_put(path, config)
+    return copy.deepcopy(config)
+
+
 def get_json(path: str, default: dict, need_restore: bool = True) -> dict:
     """
-    Получает данные файла настроек.
+    Получает данные файла настроек (с кэшем в памяти и подхватом ручных правок на диске).
     Создаёт файл настроек, если его нет.
     Добавляет новые данные, если такие есть.
     Не перезаписывает файл шаблоном из-за временного сбоя чтения.
@@ -400,59 +512,8 @@ def get_json(path: str, default: dict, need_restore: bool = True) -> dict:
     :param need_restore: Нужно ли сделать проверку на целостность конфига.
     :type need_restore: `bool`
     """
-    folder_path = os.path.dirname(path)
-    if folder_path and not os.path.exists(folder_path):
-        os.makedirs(folder_path, exist_ok=True)
-
-    with _io_lock:
-        if not os.path.exists(path):
-            config = copy.deepcopy(default)
-            try:
-                _write_json_atomic(path, config)
-            except Exception as e:
-                logger.error(f"[get_json] Не удалось создать {path}: {e}")
-            return config
-
-        config = None
-        last_error: Exception | None = None
-        for _ in range(_READ_ATTEMPTS):
-            try:
-                with open(path, 'r', encoding='utf-8') as f:
-                    config = json.load(f)
-                last_error = None
-                break
-            except (OSError, ValueError) as e:
-                last_error = e
-                time.sleep(_READ_RETRY_DELAY)
-
-        if last_error is not None:
-            if isinstance(last_error, ValueError):
-                # Файл действительно испорчен: сначала копия, потом шаблон
-                backup_path = _backup_broken_file(path)
-                logger.error(
-                    f"[get_json] Файл {path} повреждён ({last_error}). "
-                    f"Копия: {backup_path or 'не удалось сохранить'}. Восстанавливаю стандартные значения."
-                )
-                config = copy.deepcopy(default)
-                try:
-                    _write_json_atomic(path, config)
-                except Exception as e:
-                    logger.error(f"[get_json] Не удалось записать стандартные значения в {path}: {e}")
-                return config
-
-            # Файл есть, но не читается (права, блокировка) — не трогаем его
-            logger.error(f"[get_json] Не удалось прочитать {path}: {last_error}. Файл не изменён, использую стандартные значения.")
-            return copy.deepcopy(default)
-
-        if need_restore:
-            new_config = restore_config(config, default)
-            if config != new_config:
-                config = new_config
-                try:
-                    _write_json_atomic(path, config)
-                except Exception as e:
-                    logger.error(f"[get_json] Не удалось дописать новые поля в {path}: {e}")
-        return config
+    with _lock_for(path):
+        return _load_json_locked(path, default, need_restore)
 
 
 def set_json(path: str, new: dict):
@@ -467,8 +528,9 @@ def set_json(path: str, new: dict):
     """
     try:
         logger.debug(f"[set_json] Начало записи в {path}")
-        with _io_lock:
+        with _lock_for(path):
             _write_json_atomic(path, new)
+            _cache_put(path, new)
         logger.debug(f"[set_json] Запись завершена: {path}")
     except PermissionError as e:
         dir_path = os.path.dirname(path)
@@ -485,12 +547,39 @@ def set_json(path: str, new: dict):
         raise
 
 
+def edit_json(path: str, default: list | dict, mutator, need_restore: bool = True):
+    """
+    Атомарно (под блокировкой файла) читает актуальные данные, применяет `mutator(data)`
+    и сохраняет изменения на диск. Защищает от гонок между потоками и меню Telegram.
+
+    Если `mutator` выбрасывает исключение — файл на диске и кэш не изменяются.
+    Возвращает результат `mutator(data)`.
+    """
+    with _lock_for(path):
+        current = _load_json_locked(path, default, need_restore)
+        before = copy.deepcopy(current)
+        result = mutator(current)
+        # Поддерживаем и in-place мутаторы (возвращают None/флаг), и мутаторы, возвращающие новый контейнер
+        target = result if isinstance(result, type(default)) else current
+        if target != before:
+            _write_json_atomic(path, target)
+            _cache_put(path, target)
+        return copy.deepcopy(result) if isinstance(result, (dict, list)) else result
+
+
 class Settings:
+
+    @staticmethod
+    def _find_file(name: str, data: list[SettingsFile] = DATA) -> SettingsFile:
+        for file in data:
+            if file.name == name:
+                return file
+        raise KeyError(f"Файл настроек '{name}' не найден")
 
     @staticmethod
     def get(name: str, data: list[SettingsFile] = DATA) -> dict | None:
         try:
-            file = [file for file in data if file.name == name][0]
+            file = Settings._find_file(name, data)
             return get_json(file.path, file.default, file.need_restore)
         except Exception as e:
             from logging import getLogger
@@ -500,10 +589,27 @@ class Settings:
     @staticmethod
     def set(name: str, new: list | dict, data: list[SettingsFile] = DATA):
         try:
-            file = [file for file in data if file.name == name][0]
+            file = Settings._find_file(name, data)
             set_json(file.path, new)
             from logging import getLogger
             getLogger("settings").debug(f"Настройки '{name}' сохранены в {file.path}")
         except Exception as e:
             from logging import getLogger
             getLogger("settings").error(f"Ошибка сохранения настроек '{name}': {e}", exc_info=True)
+
+    @staticmethod
+    def edit(name: str, mutator, data: list[SettingsFile] = DATA):
+        """Транзакционно изменяет файл настроек без гонок между потоками."""
+        file = Settings._find_file(name, data)
+        return edit_json(file.path, file.default, mutator, file.need_restore)
+
+    @staticmethod
+    def invalidate_cache(name: str | None = None, data: list[SettingsFile] = DATA) -> None:
+        if name is None:
+            _cache_drop(None)
+            return
+        try:
+            file = Settings._find_file(name, data)
+            _cache_drop(file.path)
+        except KeyError:
+            pass

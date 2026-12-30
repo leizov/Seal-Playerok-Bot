@@ -27,6 +27,8 @@ logger = logging.getLogger("seal.auth")
 
 AUTH_CANCEL_CB = "playerok_auth_cancel"
 AUTH_SETUP_LATER_CB = "playerok_auth_setup_later"
+AUTH_ENTER_API_KEY_CB = "playerok_auth_enter_api_key"
+AUTH_ENTER_COOKIES_CB = "playerok_auth_enter_cookies"
 AUTH_ENTER_UA_CB = "playerok_auth_enter_ua"
 AUTH_SKIP_UA_CB = "playerok_auth_skip_ua"
 AUTH_ENTER_PROXY_CB = "playerok_auth_enter_proxy"
@@ -55,6 +57,9 @@ _SET_COOKIE_ATTRS = {
 def _onboarding_required(config: dict | None) -> bool:
     cfg = config or {}
     api_cfg = cfg.get("playerok", {}).get("api", {})
+    api_key = str(api_cfg.get("api_key") or "").strip()
+    if api_key:
+        return False
     cookies = str(api_cfg.get("cookies") or "").strip()
     user_agent = str(api_cfg.get("user_agent") or "").strip()
     return not cookies or not user_agent
@@ -259,9 +264,19 @@ def _auth_ua_input_kb() -> InlineKeyboardMarkup:
     )
 
 
+def _auth_api_key_onboarding_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🍪 Войти по cookies (до 31.01.2027)", callback_data=AUTH_ENTER_COOKIES_CB)],
+            [InlineKeyboardButton(text="⏱ Настрою позже", callback_data=AUTH_SETUP_LATER_CB)],
+        ]
+    )
+
+
 def _auth_cookie_input_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
+            [InlineKeyboardButton(text="🔑 Войти по API-ключу (рекомендуется)", callback_data=AUTH_ENTER_API_KEY_CB)],
             [InlineKeyboardButton(text="⏱ Настрою позже", callback_data=AUTH_SETUP_LATER_CB)],
         ]
     )
@@ -290,6 +305,7 @@ def _auth_proxy_choice_kb() -> InlineKeyboardMarkup:
 def _recovery_start_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
+            [InlineKeyboardButton(text="🔑 Ввести API-ключ (рекомендуется)", callback_data=AUTH_ENTER_API_KEY_CB)],
             [InlineKeyboardButton(text="📥 Отправить cookies", callback_data=RECOVERY_OPEN_CB)],
             [InlineKeyboardButton(text="❌ Отмена", callback_data=AUTH_CANCEL_CB)],
         ]
@@ -299,7 +315,7 @@ def _recovery_start_kb() -> InlineKeyboardMarkup:
 def _setup_later_hint_text() -> str:
     return (
         "ℹ️ Настройте позже.\n\n"
-        "Для настройки пропишите /start -> Главное меню -> Аккаунт -> Cookie"
+        "Для настройки пропишите /start → Главное меню → Аккаунт → API-ключ"
     )
 
 
@@ -440,6 +456,49 @@ async def _probe_playerok_credentials(
         return False, str(e)
 
 
+async def _probe_playerok_api_key(
+        *,
+        api_key: str,
+        proxy: str,
+        requests_timeout: int,
+) -> tuple[bool, str]:
+    from playerokapi.account import Account, clean_api_key
+
+    try:
+        cleaned = clean_api_key(api_key)
+    except ValueError as e:
+        return False, str(e)
+    if not cleaned:
+        return False, "API-ключ пустой."
+
+    def _worker() -> tuple[bool, str]:
+        account = object.__new__(Account)
+        try:
+            account.__init__(
+                api_key=cleaned,
+                requests_timeout=requests_timeout,
+                proxy=proxy or None,
+                persist_cookies=False,
+            )
+            account.get()
+            username = str(getattr(account, "username", "") or "").strip()
+            if username:
+                return True, f"Авторизация по API-ключу подтверждена: @{username}"
+            return True, "Авторизация по API-ключу подтверждена тестовым запросом."
+        finally:
+            try:
+                curl_session = getattr(account, "_Account__curl_session", None)
+                if curl_session is not None:
+                    curl_session.close()
+            except Exception:
+                pass
+
+    try:
+        return await asyncio.to_thread(_worker)
+    except Exception as e:
+        return False, str(e)
+
+
 def _build_probe_error_text(reason: str) -> str:
     safe_reason = html.escape(reason or "неизвестно")
     return (
@@ -470,14 +529,16 @@ async def _reset_auth_flow_data(state: FSMContext, auth_mode: str | None = None)
 
 
 async def _start_playerok_onboarding(message: types.Message, state: FSMContext) -> None:
+    from core.api_key_migration import seal_api_key_enter_prompt
+
     _set_recovery_dialog_active(message.from_user.id, True)
-    await state.set_state(states.SystemStates.waiting_for_playerok_auth_cookies)
+    await state.set_state(states.SystemStates.waiting_for_playerok_auth_api_key)
     await _reset_auth_flow_data(state, auth_mode="onboarding")
     await throw_float_message(
         state=state,
         message=message,
-        text=_auth_cookies_instruction_text("onboarding"),
-        reply_markup=_auth_cookie_input_kb(),
+        text=seal_api_key_enter_prompt(),
+        reply_markup=_auth_api_key_onboarding_kb(),
     )
 
 
@@ -1010,3 +1071,105 @@ async def handler_auth_proxy(message: types.Message, state: FSMContext):
         chosen_proxy=normalized_proxy,
         actor_user_id=message.from_user.id,
     )
+
+
+@router.callback_query(F.data == AUTH_ENTER_COOKIES_CB)
+async def callback_auth_enter_cookies(callback: types.CallbackQuery, state: FSMContext):
+    await state.set_state(states.SystemStates.waiting_for_playerok_auth_cookies)
+    await _reset_auth_flow_data(state, auth_mode="onboarding")
+    _set_recovery_dialog_active(callback.from_user.id, True)
+    await throw_float_message(
+        state=state,
+        message=callback.message,
+        callback=callback,
+        text=_auth_cookies_instruction_text("onboarding"),
+        reply_markup=_auth_cookie_input_kb(),
+    )
+
+
+@router.callback_query(F.data == AUTH_ENTER_API_KEY_CB)
+async def callback_auth_enter_api_key(callback: types.CallbackQuery, state: FSMContext):
+    from core.api_key_migration import seal_api_key_enter_prompt
+
+    data = await state.get_data()
+    mode = _auth_mode(data)
+    _set_recovery_dialog_active(callback.from_user.id, True)
+    await state.set_state(states.SystemStates.waiting_for_playerok_auth_api_key)
+    await _reset_auth_flow_data(state, auth_mode=mode)
+    await throw_float_message(
+        state=state,
+        message=callback.message,
+        callback=callback,
+        text=seal_api_key_enter_prompt(),
+        reply_markup=_auth_api_key_onboarding_kb() if mode == "onboarding" else _auth_cancel_kb(),
+    )
+
+
+@router.message(states.SystemStates.waiting_for_playerok_auth_api_key, F.text)
+async def handler_auth_api_key(message: types.Message, state: FSMContext):
+    from core.text import esc, mask_api_key, safe_error
+    from playerokapi.account import clean_api_key
+
+    data = await state.get_data()
+    mode = _auth_mode(data)
+    retry_kb = _auth_api_key_onboarding_kb() if mode == "onboarding" else _auth_cancel_kb()
+    raw_text = message.text or ""
+
+    # Удаляем сообщение с API-ключом из чата сразу
+    try:
+        await message.delete()
+    except Exception:
+        pass
+
+    try:
+        cleaned_key = clean_api_key(raw_text)
+        if not cleaned_key or len(cleaned_key) < 8:
+            raise ValueError("API-ключ слишком короткий или пустой.")
+    except Exception as e:
+        await throw_float_message(
+            state=state,
+            message=message,
+            text=(
+                f"❌ <b>Некорректный API-ключ:</b> <code>{esc(safe_error(e))}</code>\n\n"
+                "Скопируйте ключ с playerok.com/api-keys и отправьте ещё раз."
+            ),
+            reply_markup=retry_kb,
+            delete_user_message=False,
+        )
+        return
+
+    config = sett.get("config")
+    api_cfg = config["playerok"]["api"]
+    await throw_float_message(
+        state=state,
+        message=message,
+        text="⏳ Проверяю API-ключ Playerok тестовым запросом...",
+        reply_markup=templ.destroy_kb(),
+        delete_user_message=False,
+    )
+
+    probe_ok, probe_message = await _probe_playerok_api_key(
+        api_key=cleaned_key,
+        proxy=str(api_cfg.get("proxy") or ""),
+        requests_timeout=int(api_cfg.get("requests_timeout") or 10),
+    )
+    if not probe_ok:
+        await throw_float_message(
+            state=state,
+            message=message,
+            text=(
+                "❌ <b>Проверка API-ключа не пройдена</b>\n\n"
+                f"Причина: <code>{esc(safe_error(probe_message))}</code>\n\n"
+                "Отправьте корректный ключ с playerok.com/api-keys."
+            ),
+            reply_markup=retry_kb,
+            delete_user_message=False,
+        )
+        return
+
+    def _save_key(cfg: dict) -> None:
+        cfg["playerok"]["api"]["api_key"] = cleaned_key
+
+    sett.edit("config", _save_key)
+    logger.info(f"🔑 API-ключ Playerok сохранён в мастере авторизации ({mask_api_key(cleaned_key)})")
+    await _finalize_auth(message=message, state=state, mode=mode, actor_user_id=message.from_user.id)

@@ -125,3 +125,44 @@ def match_auto_delivery_keyphrase(item_name: str, keyphrases: list[str]) -> str 
         if phrase_lower and (phrase_lower in item_name_lower or item_name_lower == phrase_lower):
             return phrase
     return None
+
+
+def keyphrases_overlap(phrases_a: list[str], phrases_b: list[str]) -> tuple[str, str] | None:
+    """
+    Проверяет, пересекаются ли два списка ключевых фраз (точное совпадение
+    или одна фраза является подстрокой другой без учёта регистра).
+    Возвращает конфликтующую пару `(phrase_a, phrase_b)` или None.
+    """
+    clean_a = [str(p).strip() for p in (phrases_a or []) if str(p).strip()]
+    clean_b = [str(p).strip() for p in (phrases_b or []) if str(p).strip()]
+    for pa in clean_a:
+        pa_l = pa.lower()
+        for pb in clean_b:
+            pb_l = pb.lower()
+            if pa_l == pb_l or pa_l in pb_l or pb_l in pa_l:
+                return (pa, pb)
+    return None
+
+
+def find_multi_delivery_conflict(
+    auto_deliveries: list[dict[str, Any]],
+    keyphrases: list[str],
+    exclude_index: int | None = None,
+) -> tuple[int, tuple[str, str]] | None:
+    """
+    Ищет другую включённую поштучную мультивыдачу с пересекающимися ключевыми фразами.
+    Возвращает `(index, (new_phrase, existing_phrase))` или None.
+    """
+    normalized = normalize_auto_deliveries(auto_deliveries)
+    for idx, entry in enumerate(normalized):
+        if exclude_index is not None and idx == exclude_index:
+            continue
+        if entry.get("kind") != AUTO_DELIVERY_KIND_MULTI:
+            continue
+        if not entry.get("enabled", True):
+            continue
+        overlap = keyphrases_overlap(keyphrases, entry.get("keyphrases", []))
+        if overlap is not None:
+            return (idx, overlap)
+    return None
+

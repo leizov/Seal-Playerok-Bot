@@ -215,6 +215,10 @@ class UserTypes(Enum):
     """ Модератор. """
     BOT = 2
     """ Бот. """
+    POSTMODERATOR = 3
+    """ Постмодератор. """
+    SECURITY = 4
+    """ Служба безопасности. """
 
 
 class ChatTypes(Enum):
@@ -331,6 +335,8 @@ class GameCategoryOptionTypes(Enum):
     """ Выбор типа. """
     SWITCH = 1
     """ Переключатель. """
+    RANGE = 2
+    """ Диапазон значений. """
 
 
 class GameCategoryDataFieldTypes(Enum):
@@ -365,6 +371,8 @@ class GameCategoryAutoConfirmPeriods(Enum):
     """ Семь дней. """
     SEVEN_DEYS = 1
     """ Устаревшее имя с опечаткой — алиас SEVEN_DAYS для совместимости с плагинами. """
+    FIFTEEN_DAYS = 2
+    """ Пятнадцать дней. """
 
 
 class GameCategoryInstructionTypes(Enum):

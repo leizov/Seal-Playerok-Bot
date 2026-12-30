@@ -51,6 +51,21 @@ class EventListener:
         with self.__state_lock:
             return self.__last_message_ids.get(chat_id)
 
+    def _server_now_iso(self) -> str:
+        """Текущее время UTC с поправкой на часы сервера Playerok (clock_offset)."""
+        offset = float(getattr(self.account, "clock_offset", 0.0) or 0.0)
+        return datetime.fromtimestamp(time.time() + offset, tz=timezone.utc).isoformat()
+
+    def _is_older_than(self, value_iso: str | None, reference_iso: str | None) -> bool:
+        """Сравнивает два ISO-времени по timestamp (устойчиво к формату 'Z' vs '+00:00')."""
+        if not value_iso or not reference_iso:
+            return False
+        ts_val = self._iso_to_timestamp(value_iso)
+        ts_ref = self._iso_to_timestamp(reference_iso)
+        if ts_val > 0 and ts_ref > 0:
+            return ts_val < ts_ref
+        return str(value_iso) < str(reference_iso)
+
     def _get_last_message_time(self, chat_id: str) -> str | None:
         with self.__state_lock:
             return self.__last_message_times.get(chat_id)
@@ -119,7 +134,7 @@ class EventListener:
                     current_msgs = []
                     for msg in msg_list.messages:
                         # В фоне также фильтруем сообщения до старта сессии.
-                        if self.__startup_time and msg.created_at < self.__startup_time:
+                        if self.__startup_time and self._is_older_than(msg.created_at, self.__startup_time):
                             continue
 
                         if msg.text == "{{ITEM_PAID}}" and msg.deal is not None:
@@ -553,7 +568,7 @@ class EventListener:
                     has_new_deal = False
 
                     for msg in msg_list.messages:
-                        if self.__startup_time and msg.created_at < self.__startup_time:
+                        if self.__startup_time and self._is_older_than(msg.created_at, self.__startup_time):
                             # пропускаем сообщения до запуска и маркируем чат как старый
                             is_old_chat = True
                             continue
@@ -616,14 +631,14 @@ class EventListener:
                     if msg.id == last_known_id:
                         break
                     # Дополнительная проверка по времени (защита от рассинхронизации)
-                    if last_known_time and msg.created_at < last_known_time:
+                    if last_known_time and self._is_older_than(msg.created_at, last_known_time):
                         break
                     new_msgs.append(msg)
 
                 # Обрабатываем новые сообщения в хронологическом порядке
                 for msg in reversed(new_msgs):
                     # Пропускаем сообщения, созданные до запуска бота
-                    if self.__startup_time and msg.created_at < self.__startup_time:
+                    if self.__startup_time and self._is_older_than(msg.created_at, self.__startup_time):
                         self.__logger.debug(
                             f"Чат {new_chat.id}: пропуск сообщения {msg.id}, "
                             f"созданного до первого запуска ({msg.created_at} < {self.__startup_time})"
@@ -697,8 +712,8 @@ class EventListener:
         init_chats: ChatList | None = None
         last_errors_count = 0
         try:
-            # Устанавливаем время запуска текущей сессии
-            self.__startup_time = datetime.now(timezone.utc).isoformat()
+            # Устанавливаем время запуска текущей сессии с поправкой на часы сервера Playerok
+            self.__startup_time = self._server_now_iso()
             self.__logger.info(f'Время запуска слушателя событий: {self.__startup_time} ')
             self._start_workers()
             while True:
@@ -709,12 +724,14 @@ class EventListener:
                         error_delay = min(raw_error_delay, self.__error_pause_max_seconds)
                         error_log = f'Мы попали под шквал ошибок, ставлю слушатель на паузу на {error_delay} секунд'
                         if last_errors_count > 7:
-                            error_log += '\n Проверь токен аккаунта и прокси, попробуй перезагрузить бота'
+                            error_log += '\n Проверь токен/API-ключ аккаунта и прокси, попробуй перезагрузить бота'
                         self.__logger.warning(error_log)
                         time.sleep(error_delay)
 
                     next_chats = self.account.get_chats(10)
                     if not init_chats:
+                        # После первого ответа Playerok известен точный clock_offset — калибруем границу старта
+                        self.__startup_time = self._server_now_iso()
                         # Первый запуск - инициализируем чаты
                         events = self.initialize_chats(next_chats)
                         self._bootstrap_checkpoints_from_chats(next_chats)

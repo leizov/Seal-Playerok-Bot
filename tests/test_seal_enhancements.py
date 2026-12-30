@@ -1,0 +1,753 @@
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta
+import logging
+import os
+import sys
+import tempfile
+import types as pytypes
+import unittest
+from unittest.mock import MagicMock, patch
+
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+# Повторно используем минимальные заглушки сторонних пакетов (aiogram, curl_cffi, colorama и т.д.)
+from tests.test_universal_upgrades import _install_missing_third_party_stubs
+
+_install_missing_third_party_stubs()
+
+
+class TestSealApiKeyMigration(unittest.TestCase):
+    def test_weekly_to_daily_cadence_no_quiet_hours_and_force_on_restart(self):
+        from core import api_key_migration as mig
+
+        # Интервалы: раз в неделю пока >7 дней, затем раз в день (<=7 дней)
+        self.assertEqual(mig.reminder_interval_days(30), 7)
+        self.assertEqual(mig.reminder_interval_days(8), 7)
+        self.assertEqual(mig.reminder_interval_days(7), 1)
+        self.assertEqual(mig.reminder_interval_days(3), 1)
+        self.assertEqual(mig.reminder_interval_days(0), 1)
+        self.assertEqual(mig.reminder_interval_days(-2), 1)
+
+        # Тихих часов и отложения больше нет
+        self.assertFalse(hasattr(mig, "is_quiet_window_ok"))
+        self.assertFalse(hasattr(mig, "snooze_reminder"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = os.path.join(tmp, "seal_notice.json")
+
+            # Даже в 03:00 ночи напоминание разрешено
+            ok, days_left = mig.should_send_reminder(datetime(2027, 1, 1, 3, 0), state_file=state_file)
+            self.assertTrue(ok)
+            self.assertEqual(days_left, 30)
+            mig.mark_reminder_sent(date(2027, 1, 1), state_file=state_file)
+
+            # При >7 дней повтор только через 7 дней (08.01)
+            self.assertFalse(mig.should_send_reminder(datetime(2027, 1, 7, 12, 0), state_file=state_file)[0])
+            self.assertTrue(mig.should_send_reminder(datetime(2027, 1, 8, 12, 0), state_file=state_file)[0])
+
+            # При force=True (после рестарта) срабатывает даже в тот же день
+            self.assertTrue(mig.should_send_reminder(datetime(2027, 1, 1, 18, 0), state_file=state_file, force=True)[0])
+
+            # Когда осталась ровно неделя (24.01, days_left=7) -> раз в день
+            mig.mark_reminder_sent(date(2027, 1, 24), state_file=state_file)
+            self.assertFalse(mig.should_send_reminder(datetime(2027, 1, 24, 23, 0), state_file=state_file)[0])
+            self.assertTrue(mig.should_send_reminder(datetime(2027, 1, 25, 2, 0), state_file=state_file)[0])
+
+    def test_restart_prompt_fires_once_after_tg_ready_and_has_no_snooze_button(self):
+        from plbot import playerokbot as pb_mod
+
+        bot = pb_mod.PlayerokBot.__new__(pb_mod.PlayerokBot)
+        bot.is_connected = True
+        bot.logger = logging.getLogger("test.api_key_reminder")
+        bot._last_api_key_reminder_check = 0.0
+        bot._startup_api_key_reminder_sent = False
+        bot._schedule_telegram_coroutine = MagicMock(side_effect=lambda coro: coro.close() if hasattr(coro, "close") else None)
+
+        fake_tg = MagicMock()
+        fake_tg.log_event = MagicMock(return_value="coro-placeholder")
+        fake_cfg = {"playerok": {"api": {"api_key": "", "cookies": "token=abc"}}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = os.path.join(tmp, "notice.json")
+            from core import api_key_migration as mig
+            # Даже если уже отправляли сегодня, после рестарта должно отправиться 1 раз
+            mig.mark_reminder_sent(state_file=state_file)
+
+            with patch.object(mig, "SEAL_NOTICE_STATE_FILE", state_file), \
+                 patch.object(pb_mod.sett, "get", return_value=fake_cfg), \
+                 patch.object(pb_mod, "get_telegram_bot", return_value=fake_tg), \
+                 patch.object(pb_mod, "get_telegram_bot_loop", return_value=None):
+                # TG loop ещё не готов -> не отправляем и не помечаем отправленным
+                bot._maybe_remind_api_key_migration()
+                self.assertFalse(bot._startup_api_key_reminder_sent)
+                fake_tg.log_event.assert_not_called()
+
+            with patch.object(mig, "SEAL_NOTICE_STATE_FILE", state_file), \
+                 patch.object(pb_mod.sett, "get", return_value=fake_cfg), \
+                 patch.object(pb_mod, "get_telegram_bot", return_value=fake_tg), \
+                 patch.object(pb_mod, "get_telegram_bot_loop", return_value=object()):
+                # TG loop готов -> отправляет ровно 1 раз сразу после рестарта
+                bot._maybe_remind_api_key_migration()
+                self.assertTrue(bot._startup_api_key_reminder_sent)
+                fake_tg.log_event.assert_called_once()
+                # Повторный вызов в этом же запуске не спамит
+                bot._maybe_remind_api_key_migration()
+                fake_tg.log_event.assert_called_once()
+
+    def test_reminder_content_and_prompts_without_removed_phrases(self):
+        from core import api_key_migration as mig
+
+        for days_left in (25, 7, 3, 0, -1):
+            title, body = mig.build_reminder_content(days_left)
+            self.assertIn("playerok.com/api-keys", body)
+            self.assertNotIn("удалит ваше сообщение", body)
+            self.assertNotIn("раздел ключей не открывается", body)
+            self.assertTrue(title)
+
+        enter_text = mig.seal_api_key_enter_prompt()
+        self.assertIn("31.01.2027", enter_text)
+        self.assertIn("plk_", enter_text)
+        self.assertNotIn("раздел ключей не открывается", enter_text)
+        self.assertNotIn("удалит ваше сообщение", enter_text)
+
+        onboard_text = mig.seal_onboarding_prompt()
+        self.assertIn("31.01.2027", onboard_text)
+        self.assertIn("API-ключ", onboard_text)
+
+    def test_new_user_onboarding_asks_for_api_key_first(self):
+        import asyncio
+        from tgbot.handlers import states_system as ss
+        from tgbot import states
+
+        fake_msg = MagicMock()
+        fake_msg.from_user = pytypes.SimpleNamespace(id=12345)
+        fake_state = MagicMock()
+        captured = {}
+
+        async def _set_state(st):
+            captured["state"] = st
+
+        async def _get_data():
+            return {}
+
+        async def _set_data(d):
+            captured["data"] = d
+
+        async def _throw(**kwargs):
+            captured["throw"] = kwargs
+
+        fake_state.set_state = _set_state
+        fake_state.get_data = _get_data
+        fake_state.set_data = _set_data
+
+        with patch.object(ss, "_set_recovery_dialog_active"), \
+             patch.object(ss, "throw_float_message", side_effect=_throw):
+            asyncio.run(ss._start_playerok_onboarding(fake_msg, fake_state))
+
+        self.assertIs(captured["state"], states.SystemStates.waiting_for_playerok_auth_api_key)
+        self.assertIn("plk_", captured["throw"]["text"])
+
+
+class TestOneClickDeliveryRetry(unittest.TestCase):
+    def _make_bare_bot(self):
+        from plbot.playerokbot import PlayerokBot
+
+        bot = PlayerokBot.__new__(PlayerokBot)
+        bot.is_connected = True
+        bot.account = MagicMock()
+        bot.logger = logging.getLogger("test.retry")
+        bot.send_message = MagicMock(return_value=MagicMock(id="msg-new"))
+        bot._find_sent_message = MagicMock(return_value=None)
+        return bot
+
+    def test_delivery_history_update_and_retry_with_dedup(self):
+        from plbot import delivery_history as dh
+
+        with tempfile.TemporaryDirectory() as tmp:
+            hist_file = os.path.join(tmp, "delivery_history.json")
+            img_file = os.path.join(tmp, "pic.png")
+            with open(img_file, "wb") as f:
+                f.write(b"\x89PNG\r\n\x1a\n")
+
+            with patch.object(dh, "HISTORY_FILE", hist_file), \
+                 patch("plbot.playerokbot.existing_image_paths", side_effect=lambda refs: [p for p in refs if os.path.exists(p)]):
+                rec = dh.add_record(
+                    buyer="buyer1",
+                    item_name="Steam Key",
+                    deal_id="deal-100",
+                    chat_id="chat-100",
+                    kind="static",
+                    status=dh.STATUS_FAILED,
+                    message="Ваш ключ: ABC-123",
+                    images=[img_file],
+                    delivery_format="",
+                )
+                self.assertEqual(rec["images"], [img_file])
+                rec_id = rec["id"]
+
+                # 1. Антидубль: сообщение уже найдено в чате -> повторная отправка НЕ вызывается
+                bot = self._make_bare_bot()
+                bot._find_sent_message.return_value = MagicMock(id="msg-existing")
+                res = bot.retry_delivery_record(rec_id)
+                self.assertTrue(res["ok"])
+                self.assertTrue(res["already_in_chat"])
+                bot.send_message.assert_not_called()
+                self.assertEqual(dh.get_record(rec_id)["status"], dh.STATUS_SENT)
+
+                # 2. Повторный клик по уже выданной записи -> already_sent=True
+                res_again = bot.retry_delivery_record(rec_id)
+                self.assertTrue(res_again["ok"])
+                self.assertTrue(res_again["already_sent"])
+                bot.send_message.assert_not_called()
+
+                # 3. Запись только с картинками (без дубля) -> отправляет text=None и images=[img_file]
+                rec_img = dh.add_record(
+                    buyer="buyer2",
+                    item_name="QR Card",
+                    deal_id="deal-101",
+                    chat_id="chat-101",
+                    kind="static",
+                    status=dh.STATUS_FAILED,
+                    message="🖼 Только картинки (1 шт.)",
+                    images=[img_file],
+                )
+                bot2 = self._make_bare_bot()
+                res2 = bot2.retry_delivery_record(rec_img["id"])
+                self.assertTrue(res2["ok"])
+                self.assertFalse(res2["already_in_chat"])
+                bot2.send_message.assert_called_once_with("chat-101", None, images=[img_file])
+                self.assertEqual(dh.get_record(rec_img["id"])["status"], dh.STATUS_SENT)
+
+    def test_manual_delivery_renders_multi_template(self):
+        from plbot import delivery_history as dh
+
+        with tempfile.TemporaryDirectory() as tmp:
+            hist_file = os.path.join(tmp, "delivery_history.json")
+            with patch.object(dh, "HISTORY_FILE", hist_file), \
+                 patch("plbot.playerokbot.existing_image_paths", return_value=[]):
+                rec = dh.add_record(
+                    buyer="Alice",
+                    item_name="Promo Code",
+                    item_price=250,
+                    deal_id="deal-200",
+                    chat_id="chat-200",
+                    kind="multi",
+                    status=dh.STATUS_OUT_OF_STOCK,
+                    message="",
+                    delivery_format="Привет, {username}! Код для {deal_item_name}: {good}",
+                )
+                bot = self._make_bare_bot()
+                res = bot.manual_deliver_for_record(rec["id"], "SEAL-777")
+                self.assertTrue(res["ok"])
+                expected_text = "Привет, Alice! Код для Promo Code: SEAL-777"
+                self.assertEqual(res["sent_text"], expected_text)
+                bot.send_message.assert_called_once_with("chat-200", expected_text, images=None)
+
+                updated = dh.get_record(rec["id"])
+                self.assertEqual(updated["status"], dh.STATUS_SENT)
+                self.assertEqual(updated["good"], "SEAL-777")
+                self.assertEqual(updated["message"], expected_text)
+                self.assertTrue(updated["retried_manual"])
+
+
+class TestParserAndDealRevenue(unittest.TestCase):
+    def setUp(self):
+        from plbot.deal_revenue import reset_observed_net_ratio
+        reset_observed_net_ratio()
+
+    def tearDown(self):
+        from plbot.deal_revenue import reset_observed_net_ratio
+        reset_observed_net_ratio()
+
+    def test_parser_preserves_transaction_deal_id_and_item_priority_price(self):
+        from playerokapi import parser
+        from playerokapi.enums import PriorityTypes
+
+        tx = parser.transaction({
+            "id": "tx-1",
+            "operation": "SELL",
+            "direction": "IN",
+            "status": "CONFIRMED",
+            "value": 800,
+            "fee": 200,
+            "createdAt": "2026-12-25T10:00:00Z",
+            "props": {"dealId": "deal-abc", "fee": 20},
+        })
+        self.assertEqual(tx.deal_id, "deal-abc")
+        self.assertEqual(tx.value, 800)
+
+        # item_deal с __typename="MyItem" обязан сохранить priority и priority_price
+        deal = parser.item_deal({
+            "id": "deal-abc",
+            "status": "PAID",
+            "createdAt": "2026-12-25T10:00:00Z",
+            "transaction": {
+                "id": "tx-1",
+                "operation": "SELL",
+                "direction": "IN",
+                "status": "CONFIRMED",
+                "value": 800,
+                "createdAt": "2026-12-25T10:00:00Z",
+            },
+            "item": {
+                "__typename": "MyItem",
+                "id": "item-1",
+                "name": "Premium Lot",
+                "price": 1000,
+                "rawPrice": 1000,
+                "priority": "PREMIUM",
+                "priorityPrice": 79,
+                "feeMultiplier": 0.8,
+            },
+        })
+        self.assertEqual(deal.item.priority, PriorityTypes.PREMIUM)
+        self.assertEqual(deal.item.priority_price, 79)
+
+        # Обычный parser.item() тоже должен сохранять priority и priority_price
+        plain_item = parser.item({
+            "id": "item-2",
+            "name": "Regular Lot",
+            "price": 500,
+            "priority": "PREMIUM",
+            "priorityPrice": 49,
+        })
+        self.assertEqual(plain_item.priority, PriorityTypes.PREMIUM)
+        self.assertEqual(plain_item.priority_price, 49)
+
+    def test_resolve_deal_revenue_priority_and_premium_cost(self):
+        from playerokapi.enums import PriorityTypes
+        from plbot.deal_revenue import (
+            apply_fee_multiplier,
+            extract_deal_premium_cost,
+            fetch_sell_transactions_map,
+            resolve_deal_revenue,
+        )
+
+        # Разные форматы fee_multiplier
+        self.assertEqual(apply_fee_multiplier(1000, 0.8), 800.0)
+        self.assertEqual(apply_fee_multiplier(1000, 0.2), 800.0)
+        self.assertEqual(apply_fee_multiplier(1200, 1.2), 1000.0)
+        self.assertEqual(apply_fee_multiplier(1000, 1.0), 1000.0)
+
+        # 1. transaction.value имеет высший приоритет (+ запоминает observed_net_ratio = 0.85)
+        deal_tx = pytypes.SimpleNamespace(
+            id="d1",
+            transaction=pytypes.SimpleNamespace(value=850),
+            item=pytypes.SimpleNamespace(price=1000, priority=PriorityTypes.PREMIUM, priority_price=79),
+        )
+        self.assertEqual(resolve_deal_revenue(deal_tx), (850.0, "transaction"))
+        self.assertEqual(extract_deal_premium_cost(deal_tx), 79.0)
+
+        # 2. tx_map (SELL-транзакция по dealId)
+        deal_map = pytypes.SimpleNamespace(
+            id="d2",
+            transaction=None,
+            item=pytypes.SimpleNamespace(price=500, priority=PriorityTypes.DEFAULT, priority_price=79),
+        )
+        self.assertEqual(
+            resolve_deal_revenue(deal_map, tx_by_deal={"d2": {"value": 410, "created_at": "2026-12-26T10:00:00Z"}}),
+            (410.0, "tx_map"),
+        )
+        # DEFAULT приоритет -> расход на Премиум строго 0.0
+        self.assertEqual(extract_deal_premium_cost(deal_map), 0.0)
+
+        # 3. fee_multiplier (когда нет transaction и нет в tx_map)
+        deal_fm = pytypes.SimpleNamespace(
+            id="d3",
+            transaction=None,
+            item=pytypes.SimpleNamespace(price=1000, fee_multiplier=0.8),
+        )
+        self.assertEqual(resolve_deal_revenue(deal_fm), (800.0, "fee_multiplier"))
+
+        # 4. observed_net_ratio используется как оценка, если fee_multiplier отсутствует
+        deal_obs = pytypes.SimpleNamespace(
+            id="d4",
+            transaction=None,
+            item=pytypes.SimpleNamespace(price=1000),
+        )
+        amt_obs, src_obs = resolve_deal_revenue(deal_obs)
+        self.assertEqual(src_obs, "estimated")
+        self.assertGreater(amt_obs, 800.0)  # между 820 и 850 (сглаженный 0.85 + 0.82)
+        self.assertLess(amt_obs, 900.0)
+
+        # 5. Без observed ratio и без fee_multiplier -> дефолт 20%
+        from plbot.deal_revenue import reset_observed_net_ratio
+        reset_observed_net_ratio()
+        self.assertEqual(resolve_deal_revenue(deal_obs), (800.0, "estimated"))
+
+        # 6. fetch_sell_transactions_map собирает страницы SELL-транзакций
+        fake_acc = MagicMock()
+        page1 = pytypes.SimpleNamespace(
+            transactions=[
+                pytypes.SimpleNamespace(deal_id="d10", value=320, created_at="2026-12-27T11:00:00Z"),
+                pytypes.SimpleNamespace(deal_id=None, value=999, created_at="2026-12-27T10:00:00Z"),
+            ],
+            page_info=pytypes.SimpleNamespace(has_next_page=True, end_cursor="c1"),
+        )
+        page2 = pytypes.SimpleNamespace(
+            transactions=[
+                pytypes.SimpleNamespace(deal_id="d11", value=640, created_at="2026-12-26T11:00:00Z"),
+            ],
+            page_info=pytypes.SimpleNamespace(has_next_page=False, end_cursor="c2"),
+        )
+        fake_acc.get_transactions.side_effect = [page1, page2]
+        tx_map = fetch_sell_transactions_map(fake_acc, pause_seconds=0.0)
+        self.assertEqual(set(tx_map.keys()), {"d10", "d11"})
+        self.assertEqual(tx_map["d10"]["value"], 320.0)
+        self.assertEqual(tx_map["d11"]["created_at"], "2026-12-26T11:00:00Z")
+
+    def test_deal_formatter_shows_commission_and_premium(self):
+        from playerokapi.enums import PriorityTypes
+        from tgbot.utils.deal_formatter import format_deal_card_text
+
+        deal = pytypes.SimpleNamespace(
+            id="12345678-abcd",
+            status=pytypes.SimpleNamespace(name="PAID"),
+            created_at="2026-12-28T12:00:00Z",
+            price=1000,
+            user=pytypes.SimpleNamespace(username="buyer_x"),
+            item=pytypes.SimpleNamespace(
+                name="Super Lot",
+                price=1000,
+                priority=PriorityTypes.PREMIUM,
+                priority_price=79,
+                category=pytypes.SimpleNamespace(name="Keys"),
+                game=pytypes.SimpleNamespace(name="Steam"),
+            ),
+            transaction=pytypes.SimpleNamespace(value=800),
+            review=None,
+            obtaining_fields=[],
+            comment_from_buyer=None,
+        )
+        card = format_deal_card_text(deal)
+        self.assertIn("800.00 ₽ (комиссия 200.00 ₽)", card)
+        self.assertIn("⭐ <b>Премиум:</b> 79.00 ₽", card)
+
+
+class TestStatsPremiumAndWeeklyFix(unittest.TestCase):
+    def setUp(self):
+        from plbot import stats as st
+
+        self._orig_stats = st._stats
+        self._orig_file = st.STATS_FILE
+        self._tmp = tempfile.TemporaryDirectory()
+        st.STATS_FILE = os.path.join(self._tmp.name, "stats.json")
+        st._stats = st.Stats(
+            bot_launch_time=datetime(2026, 12, 1, 10, 0),
+            month_started_at=datetime(2026, 12, 1, 0, 0),
+            month_key="2026-12",
+            sales_total_count=0,
+            reviews_total_count=0,
+            refund_total_count=0,
+            sales_total_sum=0.0,
+            refund_total_sum=0.0,
+            raises_total_sum=0.0,
+            sales_month_count=0,
+            reviews_month_count=0,
+            refund_month_count=0,
+            sales_month_sum=0.0,
+            refund_month_sum=0.0,
+            raises_month_sum=0.0,
+            premium_total_sum=0.0,
+            premium_month_sum=0.0,
+            daily_started_at=None,
+            hours_started_at=datetime(2026, 12, 28, 0, 0),
+            daily={},
+        )
+
+    def tearDown(self):
+        from plbot import stats as st
+
+        st._stats = self._orig_stats
+        st.STATS_FILE = self._orig_file
+        self._tmp.cleanup()
+
+    def test_premium_deduction_in_net_and_chart_series(self):
+        from plbot import stats as st
+
+        fixed_now = datetime(2026, 12, 28, 15, 30)  # Понедельник
+        with patch.object(st, "msk_now", return_value=fixed_now):
+            st.record_new_deal(800.0, item_name="VIP Pack", premium_cost=79.0)
+            st.record_new_deal(400.0, item_name="Basic Pack", premium_cost=0.0)
+            st.record_refund(100.0)
+            st.record_raise(50.0)
+
+            s = st.get_stats()
+            self.assertEqual(s.sales_total_sum, 1200.0)
+            self.assertEqual(s.premium_total_sum, 79.0)
+            self.assertEqual(s.premium_month_sum, 79.0)
+
+            summary = st.summarize_days(["2026-12-28"])
+            self.assertEqual(summary["sales_count"], 2)
+            self.assertEqual(summary["sales_sum"], 1200.0)
+            self.assertEqual(summary["refund_sum"], 100.0)
+            self.assertEqual(summary["premium_sum"], 79.0)
+            self.assertEqual(summary["raises_sum"], 50.0)
+            # 1200 - 100 - 79 - 50 = 971
+            self.assertEqual(summary["net_sum"], 971.0)
+            self.assertEqual(summary["best_day"], {"date": "2026-12-28", "sum": 1200.0, "count": 2})
+
+            # Почасовой график "today" учитывает premium и refund в net, но отдельной линии premium нет
+            series_today = st.chart_series("today")
+            self.assertNotIn("premium", series_today["metrics"])
+            self.assertEqual(series_today["metrics"]["count"][15], 2)
+            self.assertEqual(series_today["metrics"]["sum"][15], 1200.0)
+            self.assertEqual(series_today["metrics"]["raises"][15], 50.0)
+            self.assertEqual(series_today["metrics"]["net"][15], 971.0)
+
+    def test_weekly_stats_daily_started_at_clamp_and_calweek_vs_week(self):
+        from plbot import stats as st
+        from tgbot.templates import stats as stats_templ
+
+        # Имитируем журнал за 6 дней (23.12..28.12), но daily_started_at сбился на "сегодня" (28.12)
+        fixed_monday = datetime(2026, 12, 28, 12, 0)
+        st._stats.daily_started_at = fixed_monday
+        for offset, (cnt, val, prem) in enumerate([(2, 500.0, 49.0), (1, 300.0, 0.0), (3, 900.0, 79.0)]):
+            day_key = (fixed_monday.date() - timedelta(days=5 - offset)).isoformat()  # 23.12, 24.12, 25.12
+            day = st._empty_day()
+            day["sales_count"] = cnt
+            day["sales_sum"] = val
+            day["premium_sum"] = prem
+            st._stats.daily[day_key] = day
+        day_mon = st._empty_day()
+        day_mon["sales_count"] = 1
+        day_mon["sales_sum"] = 200.0
+        st._stats.daily["2026-12-28"] = day_mon
+
+        with patch.object(st, "msk_now", return_value=fixed_monday):
+            # ensure_month_window и chart_series("week") обязаны вернуть daily_started_at к 2026-12-23
+            st.ensure_month_window()
+            self.assertEqual(st._stats.daily_started_at.date(), date(2026, 12, 23))
+
+            week_series = st.chart_series("week")
+            # 22.12 — раньше самой ранней записи (None), 23.12..28.12 — реальные числа!
+            self.assertEqual(len(week_series["labels"]), 7)
+            self.assertNotIn("premium", week_series["metrics"])
+            self.assertIsNone(week_series["metrics"]["sum"][0])  # 22.12
+            self.assertEqual(week_series["metrics"]["sum"][1], 500.0)  # 23.12
+            self.assertEqual(week_series["metrics"]["net"][1], 451.0)
+            self.assertEqual(week_series["metrics"]["sum"][6], 200.0)  # 28.12
+
+            # В понедельник calweek — 1 день (28.12), week — 7 дней (22.12..28.12)
+            self.assertEqual(st.period_days("calweek", fixed_monday.date()), ["2026-12-28"])
+            self.assertEqual(len(st.period_days("week", fixed_monday.date())), 7)
+            self.assertEqual(st.format_period_range("calweek", fixed_monday.date()), "28.12.2026")
+            self.assertEqual(st.format_period_range("week", fixed_monday.date()), "22.12 — 28.12.2026")
+
+            # Текст статистики показывает «С понедельника (28.12.2026, 1 дн.)», Премиум и Чистыми
+            with patch.object(stats_templ, "_get_balance_info", return_value=("1000.00", "500.00")):
+                txt_cal = stats_templ.stats_text("calweek")
+                self.assertIn("С понедельника (28.12.2026, 1 дн.)", txt_cal)
+                self.assertIn("Расходы на Премиум", txt_cal)
+                self.assertIn("Чистыми", txt_cal)
+
+                txt_week = stats_templ.stats_text("week")
+                self.assertIn("За 7 дней (22.12 — 28.12.2026)", txt_week)
+                self.assertIn("128.00", txt_week)  # 49 + 79 Премиум
+                self.assertIn("1772.00", txt_week)  # 1900 - 128 Чистыми
+
+
+class TestProductStatsCommissionPremiumAndReimport(unittest.TestCase):
+    def setUp(self):
+        from plbot import product_stats as ps
+        from plbot.deal_revenue import reset_observed_net_ratio
+
+        reset_observed_net_ratio()
+        self._orig_file = ps.PRODUCT_STATS_FILE
+        self._orig_data = ps._data
+        self._orig_index = ps._by_key
+        self._orig_prune_day = ps._last_prune_day
+        self._tmp = tempfile.TemporaryDirectory()
+        ps.PRODUCT_STATS_FILE = os.path.join(self._tmp.name, "product_stats.json")
+        ps._data = None
+        ps._by_key = {}
+        ps._last_prune_day = None
+
+    def tearDown(self):
+        from plbot import product_stats as ps
+        from plbot.deal_revenue import reset_observed_net_ratio
+
+        if ps._save_timer is not None:
+            ps._save_timer.cancel()
+            ps._save_timer = None
+        ps._dirty = False
+        reset_observed_net_ratio()
+        ps.PRODUCT_STATS_FILE = self._orig_file
+        ps._data = self._orig_data
+        ps._by_key = self._orig_index
+        ps._last_prune_day = self._orig_prune_day
+        self._tmp.cleanup()
+
+    def test_product_summary_and_chart_deduct_premium(self):
+        from plbot import product_stats as ps
+
+        when = datetime(2026, 12, 27, 14, 0)
+        with patch.object(ps, "msk_now", return_value=datetime(2026, 12, 28, 12, 0)):
+            ps.record_sale("d1", "Gold Pack", 800.0, buyer="u1", when=when, premium_cost=79.0)
+            ps.record_sale("d2", "Gold Pack", 800.0, buyer="u2", when=when, premium_cost=79.0)
+            ps.record_refund("d2", "Gold Pack", 800.0)
+            ps.record_raise("Gold Pack", 40.0)
+
+            rows = ps.list_products()
+            self.assertEqual(len(rows), 1)
+            pid = rows[0]["id"]
+
+            summary = ps.product_summary(pid)
+            self.assertEqual(summary["sum"], 1600.0)
+            self.assertEqual(summary["refund_sum"], 800.0)
+            self.assertEqual(summary["premium_sum"], 158.0)
+            self.assertEqual(summary["raise_sum"], 40.0)
+            # 1600 - 800 - 158 - 40 = 602
+            self.assertEqual(summary["net"], 602.0)
+
+            series = ps.product_chart_series(pid, "7d")
+            self.assertNotIn("premium", series["metrics"])
+            # 27.12 — предпоследний день в 7d (индекс 5 из 0..6)
+            self.assertEqual(series["metrics"]["sum"][5], 1600.0)
+
+            from tgbot.templates.product_stats import product_card_text
+            card_txt = product_card_text(summary)
+            self.assertIn("Расходы на Премиум", card_txt)
+            self.assertIn("158", card_txt)
+
+    def test_history_import_enriches_partial_deals_and_reimport_preserves_raises(self):
+        from playerokapi.enums import PriorityTypes
+        from plbot import product_stats as ps
+
+        # Имитируем ответ get_deals (PartialItemDeal без transaction, createdAt и priorityPrice)
+        partial_deals = [
+            pytypes.SimpleNamespace(
+                id="d-hist-1",
+                status=pytypes.SimpleNamespace(name="CONFIRMED"),
+                user=pytypes.SimpleNamespace(id="buyer-1", username="b1"),
+                item=pytypes.SimpleNamespace(name="Mega Key", price=1000),
+                transaction=None,
+                review=None,
+            ),
+            pytypes.SimpleNamespace(
+                id="d-hist-2",
+                status=pytypes.SimpleNamespace(name="CONFIRMED"),
+                user=pytypes.SimpleNamespace(id="buyer-2", username="b2"),
+                item=pytypes.SimpleNamespace(name="Mega Key", price=500),
+                transaction=None,
+                review=None,
+            ),
+        ]
+        # Полные сделки из get_deal возвращают transaction.value, priorityPrice и реальные даты
+        full_deals = {
+            "d-hist-1": pytypes.SimpleNamespace(
+                id="d-hist-1",
+                status=pytypes.SimpleNamespace(name="CONFIRMED"),
+                created_at="2026-12-23T09:00:00Z",
+                user=pytypes.SimpleNamespace(id="buyer-1", username="b1"),
+                item=pytypes.SimpleNamespace(
+                    name="Mega Key", price=1000, priority=PriorityTypes.PREMIUM, priority_price=79
+                ),
+                transaction=pytypes.SimpleNamespace(value=800),
+                review=None,
+            ),
+            "d-hist-2": pytypes.SimpleNamespace(
+                id="d-hist-2",
+                status=pytypes.SimpleNamespace(name="CONFIRMED"),
+                created_at="2026-12-26T09:00:00Z",
+                user=pytypes.SimpleNamespace(id="buyer-2", username="b2"),
+                item=pytypes.SimpleNamespace(
+                    name="Mega Key", price=500, priority=PriorityTypes.DEFAULT, priority_price=0
+                ),
+                transaction=pytypes.SimpleNamespace(value=400),
+                review=None,
+            ),
+        }
+
+        fake_acc = MagicMock()
+        fake_acc.id = "seller-me"
+        fake_acc.get_transactions.return_value = pytypes.SimpleNamespace(
+            transactions=[
+                pytypes.SimpleNamespace(deal_id="d-hist-1", value=800, created_at="2026-12-23T09:00:00Z"),
+                pytypes.SimpleNamespace(deal_id="d-hist-2", value=400, created_at="2026-12-26T09:00:00Z"),
+            ],
+            page_info=pytypes.SimpleNamespace(has_next_page=False, end_cursor="tx-end"),
+        )
+        fake_acc.get_deals.return_value = pytypes.SimpleNamespace(
+            deals=partial_deals,
+            page_info=pytypes.SimpleNamespace(has_next_page=False, end_cursor="deal-end"),
+        )
+        fake_acc.get_deal.side_effect = lambda did: full_deals[did]
+
+        # Запишем поднятие до импорта, чтобы потом проверить его сохранность после reset_history_for_reimport
+        ps.record_raise("Mega Key", 35.0)
+        status = ps.run_history_import(fake_acc, sleep=lambda _s: None)
+        self.assertEqual(status, ps.HISTORY_DONE)
+
+        rows = ps.list_products()
+        self.assertEqual(len(rows), 1)
+        summary = ps.product_summary(rows[0]["id"])
+        # Выручка после комиссии: 800 + 400 = 1200 (а не 1500!), Премиум = 79, поднятия = 35
+        self.assertEqual(summary["sum"], 1200.0)
+        self.assertEqual(summary["premium_sum"], 79.0)
+        self.assertEqual(summary["raise_sum"], 35.0)
+        self.assertEqual(summary["net"], 1086.0)  # 1200 - 79 - 35
+        # Даты сохранились исторические (23.12 и 26.12), а не слиплись в один день!
+        self.assertEqual(summary["first_at"].date(), date(2026, 12, 23))
+        self.assertEqual(summary["last_at"].date(), date(2026, 12, 26))
+
+        # Сброс истории для пересчёта очищает продажи, но сохраняет поднятия
+        self.assertTrue(ps.reset_history_for_reimport())
+        self.assertEqual(ps.products_count(), 0)
+        self.assertEqual(ps.history_state()["status"], ps.HISTORY_PENDING)
+        self.assertIn(ps.normalize_name("Mega Key"), ps._ensure_loaded()["raises"])
+
+
+class TestChartsFourMetricsAndLayout(unittest.TestCase):
+    def test_toggle_all_four_metrics_and_two_panel_layout(self):
+        from core import charts
+        from tgbot.callback_handlers import charts as charts_cb
+        from tgbot.templates import charts_menu
+
+        self.assertEqual(charts.MAX_METRICS, 4)
+        self.assertNotIn("premium", charts.METRIC_STYLES)
+        self.assertNotIn("premium", charts_menu.CHART_METRICS)
+        self.assertEqual(charts.DEFAULT_PREFS["metrics"], ["count", "sum", "net"])
+
+        prefs = {"metrics": ["count"], "show_account": True}
+        # Нельзя выключить последнюю величину
+        self.assertIsNotNone(charts.toggle_metric(prefs, "count"))
+
+        # Включаем все 4 величины в произвольном порядке — порядок канонический
+        for key in ("net", "raises", "sum"):
+            self.assertIsNone(charts.toggle_metric(prefs, key))
+        self.assertEqual(prefs["metrics"], ["count", "sum", "raises", "net"])
+
+        # _layout() делит ровно на 2 панели: сверху шт, снизу все рублёвые
+        metrics = [{"key": k, "values": [1, 2, 3]} for k in prefs["metrics"]]
+        panels = charts._layout(metrics)
+        self.assertEqual(len(panels), 2)
+        self.assertEqual([m["key"] for m in panels[0]], ["count"])
+        self.assertEqual([m["key"] for m in panels[1]], ["sum", "raises", "net"])
+
+        # Только рублёвые -> 1 панель
+        rub_panels = charts._layout([m for m in metrics if m["key"] != "count"])
+        self.assertEqual(len(rub_panels), 1)
+        self.assertEqual([m["key"] for m in rub_panels[0]], ["sum", "raises", "net"])
+
+        # Подпись _totals() всегда добавляет продажи (шт), даже если count не выбран
+        series = {
+            "metrics": {
+                "count": [2, 3],
+                "sum": [800.0, 1200.0],
+                "raises": [0.0, 50.0],
+                "net": [721.0, 1150.0],
+            }
+        }
+        totals_without_count = charts_cb._totals(series, ["sum", "net"])
+        self.assertIn("Продажи: 5 шт", totals_without_count)
+        self.assertIn("Выручка: 2 000 ₽", totals_without_count)
+        self.assertIn("Чистыми: 1 871 ₽", totals_without_count)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -11,6 +11,17 @@ class RememberDealId(CallbackData, prefix="rede"):
     do: str
 
 
+class ConfirmDealAction(CallbackData, prefix="cfmd"):
+    de_id: str
+    do: str
+
+
+class DeliveryRetryAction(CallbackData, prefix="dlvrt"):
+    rec_id: int
+    action: str  # "retry" | "manual"
+    page: int = -1
+
+
 class DealView(CallbackData, prefix="dealv"):
     de_id: str
 

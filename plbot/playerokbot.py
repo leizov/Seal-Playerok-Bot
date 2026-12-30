@@ -4,8 +4,12 @@ import time
 
 import asyncio
 
-from datetime import datetime
+from collections import deque
+from datetime import date, datetime
 from html import escape
+import json
+import os
+import queue
 from urllib.parse import quote
 
 from threading import Lock, Thread
@@ -15,9 +19,11 @@ from typing import Any, Awaitable
 from colorama import Fore
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+import paths
 from core.cute_utilities import get_random_cute_png_path
 from core.chat_images import existing_image_paths, missing_refs
 from core import raise_packs
+from core.text import esc, mask_api_key, safe_error
 from playerokapi.account import Account
 from playerokapi import exceptions as plapi_exceptions
 from playerokapi.enums import *
@@ -37,13 +43,14 @@ from settings import DATA, Settings as sett
 from logging import getLogger
 from data import Data as data
 from tgbot.telegrambot import get_telegram_bot, get_telegram_bot_loop
-from tgbot.templates import log_text, log_new_mess_kb, log_new_deal_kb
+from tgbot.templates import log_text, log_new_mess_kb, log_new_deal_kb, log_delivery_failed_kb
 from tgbot.utils.message_formatter import format_system_message
 
 from .placeholders import format_template
 from .delivery_history import (
     STATUS_FAILED as DELIVERY_STATUS_FAILED, STATUS_OUT_OF_STOCK as DELIVERY_STATUS_OUT_OF_STOCK,
     STATUS_SENT as DELIVERY_STATUS_SENT, add_record as add_delivery_record,
+    get_record as get_delivery_record, update_record as update_delivery_record,
 )
 from . import product_stats
 from .stats import (
@@ -69,6 +76,44 @@ from .auto_reminder import (
     remove_deal_from_monitor as remove_deal_from_auto_reminder,
     check_auto_reminders_task,
 )
+
+
+SENT_LOOKBACK = 300  # запас на расхождение часов при сверке чата перед ретраем
+from core.api_key_migration import (
+    API_KEY_REMINDER_CHECK_SECONDS,
+    COOKIE_DEPRECATION_DATE,
+    build_reminder_content as build_api_key_reminder_content,
+    mark_reminder_sent as mark_api_key_reminder_sent,
+    should_send_reminder as should_send_api_key_reminder,
+)
+
+
+def _maybe_delivered(err: Exception) -> bool:
+    """True, если запрос отправки мог дойти до Playerok, несмотря на исключение."""
+    if isinstance(err, plapi_exceptions.RequestError):
+        # Playerok вернул GraphQL-ошибку — сообщение точно не создано
+        return False
+    if isinstance(err, (plapi_exceptions.UnauthorizedError, plapi_exceptions.CloudflareDetectedException)):
+        return False
+    if isinstance(err, plapi_exceptions.RequestOutcomeUnknownError):
+        return True
+    if isinstance(err, plapi_exceptions.CurlTimeoutError):
+        return True
+    if isinstance(err, plapi_exceptions.RequestFailedError):
+        status = getattr(err, "status_code", None)
+        return status != 429
+    return True
+
+
+def _norm_text(text: str | None) -> str:
+    return "\n".join(line.rstrip() for line in (text or "").replace("\r\n", "\n").strip().split("\n"))
+
+
+def _iso_timestamp(value: Any) -> float | None:
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError):
+        return None
 
 
 def get_playerok_bot() -> PlayerokBot | None:
@@ -112,12 +157,20 @@ class PlayerokBot:
         self._antibot_prompt_cooldown_seconds = 600
         self._cookies_save_lock = Lock()
         self._cookies_base: str | None = None
+        self._sent_ids: dict[str, deque] = {}
+        self._sent_ids_lock = Lock()
+        self._after_sale_queue: queue.Queue = queue.Queue()
+        self._after_sale_pending: set[str] = set()
+        self._after_sale_lock = Lock()
+        self._after_sale_worker_started = False
+        self._last_api_key_reminder_check = 0.0
+        self._startup_api_key_reminder_sent = False
 
         if self._is_playerok_api_ready():
             self._try_connect()
         else:
             self.connection_error = (
-                "Ожидаю активацию Playerok: заполните cookies и User-Agent через Telegram."
+                "Ожидаю активацию Playerok: задайте API-ключ (или cookies и User-Agent) через Telegram."
             )
 
         self.__saved_chats: dict[str, Chat] = {}
@@ -149,6 +202,9 @@ class PlayerokBot:
 
     def _is_playerok_api_ready(self) -> bool:
         api_cfg = self.config.get("playerok", {}).get("api", {})
+        api_key = str(api_cfg.get("api_key") or "").strip()
+        if api_key:
+            return True
         cookies = str(api_cfg.get("cookies") or "").strip()
         user_agent = str(api_cfg.get("user_agent") or "").strip()
         token = str(api_cfg.get("token") or "").strip()
@@ -166,12 +222,13 @@ class PlayerokBot:
 
         def _worker():
             item_name = getattr(getattr(deal, "item", None), "name", None)
-            amount = self._deal_amount(deal)
-            record_new_deal(amount, item_name=item_name)
+            amount, premium_cost = self._deal_financials(deal)
+            record_new_deal(amount, item_name=item_name, premium_cost=premium_cost)
             try:
                 product_stats.record_sale(
                     getattr(deal, "id", None), item_name, amount,
                     buyer=getattr(getattr(deal, "user", None), "username", None),
+                    premium_cost=premium_cost,
                 )
             except Exception as e:
                 self.logger.error(f"Не удалось записать продажу в статистику по товарам: {e}")
@@ -296,15 +353,34 @@ class PlayerokBot:
         else:
             self.logger.error(f'Автоматически подтверждение не сработало {deal_id}\nПричина: сайт хуйни')
 
-    def _deal_amount(self, deal: types.ItemDeal) -> float:
+    def _deal_financials(self, deal: types.ItemDeal) -> tuple[float, float]:
         """
-        Возвращает сумму сделки по правилу:
-        transaction.value -> item.price -> 0.0
+        Возвращает кортеж ``(чистая_выручка, расход_на_премиум)`` по сделке:
+        - чистая выручка (после комиссии Playerok): transaction.value -> fee_multiplier -> оценка;
+        - расход на Премиум-статус: item.priorityPrice (0.0 если товар без Премиума).
         """
+        from .deal_revenue import (
+            extract_deal_premium_cost,
+            record_observed_ratio,
+            resolve_deal_revenue,
+        )
+
         full_deal = deal
         deal_id = getattr(deal, "id", None)
+        gross_price = getattr(getattr(deal, "item", None), "price", None)
 
-        # Приоритетно пытаемся получить "полную" сделку с transaction.value.
+        item_obj = getattr(full_deal, "item", None)
+        prio = getattr(item_obj, "priority", None)
+        prio_is_default = (getattr(prio, "name", str(prio) if prio is not None else "").upper() == "DEFAULT")
+        has_tx_val = getattr(getattr(full_deal, "transaction", None), "value", None) is not None
+        has_prio_info = (getattr(item_obj, "priority_price", None) is not None) or prio_is_default
+
+        if has_tx_val and has_prio_info:
+            net = round(float(full_deal.transaction.value), 2)
+            record_observed_ratio(gross_price, net)
+            return net, extract_deal_premium_cost(full_deal)
+
+        # Получаем полную сделку, чтобы иметь и transaction.value, и item.priorityPrice
         for attempt in range(1, 6):
             try:
                 if self.is_connected and self.account is not None and deal_id:
@@ -315,7 +391,12 @@ class PlayerokBot:
                 if getattr(full_deal, "transaction", None):
                     val = getattr(full_deal.transaction, "value", None)
                     if val is not None:
-                        return round(float(val), 2)
+                        net = round(float(val), 2)
+                        record_observed_ratio(
+                            getattr(getattr(full_deal, "item", None), "price", None) or gross_price,
+                            net,
+                        )
+                        return net, extract_deal_premium_cost(full_deal)
             except Exception as e:
                 self.logger.warning(
                     f"Не удалось получить transaction.value для сделки {deal_id} "
@@ -325,14 +406,16 @@ class PlayerokBot:
             if attempt < 5:
                 time.sleep(4)
 
-        try:
-            price = getattr(getattr(full_deal, "item", None), "price", None)
-            if price is not None:
-                return round(float(price), 2)
-        except Exception:
-            pass
+        amount, source = resolve_deal_revenue(full_deal)
+        if source in ("fee_multiplier", "estimated"):
+            self.logger.info(
+                f"Сделка {deal_id}: transaction.value недоступен — выручка после комиссии оценена ({source}): {amount}₽"
+            )
+        return amount, extract_deal_premium_cost(full_deal)
 
-        return 0.0
+    def _deal_amount(self, deal: types.ItemDeal) -> float:
+        """Возвращает чистую выручку продавца по сделке (после вычета комиссии Playerok)."""
+        return self._deal_financials(deal)[0]
 
     def _format_deal_line(self, deal_id: str | None, emoji: str = "🧾") -> str:
         safe_deal_id = escape(str(deal_id or "—"))
@@ -386,7 +469,7 @@ class PlayerokBot:
         return False, ""
 
     def _on_playerok_cookies_update(self, cookies: dict[str, str]) -> None:
-        # Playerok продлил сессию и выдал новые токены — сохраняем в config без лишнего reconnect
+        # Playerok продлил сессию и выдал новые токены — сохраняем в config атомарно без лишнего reconnect
         try:
             account_obj = self.account
             if account_obj is not None and hasattr(account_obj, "_serialize_cookie_map"):
@@ -396,42 +479,46 @@ class PlayerokBot:
             if not str_cookies:
                 return
 
+            token_value = str(cookies.get("token") or "").strip()
+
             with self._cookies_save_lock:
-                config = sett.get("config") or {}
-                api_cfg = config.setdefault("playerok", {}).setdefault("api", {})
-                current = str(api_cfg.get("cookies") or "")
-                if current != str_cookies and self._cookies_base is not None and current != self._cookies_base:
-                    # пока бот работал, куки поменяли вручную в Telegram — старые поверх не пишем
-                    return
-                self._cookies_base = str_cookies
+                def _apply(config: dict) -> bool:
+                    api_cfg = config.setdefault("playerok", {}).setdefault("api", {})
+                    current = str(api_cfg.get("cookies") or "")
+                    if current != str_cookies and self._cookies_base is not None and current != self._cookies_base:
+                        # пока бот работал, куки поменяли вручную в Telegram — старые поверх не пишем
+                        return False
+                    self._cookies_base = str_cookies
+                    changed = False
+                    if current != str_cookies:
+                        api_cfg["cookies"] = str_cookies
+                        changed = True
+                    if token_value and str(api_cfg.get("token") or "") != token_value:
+                        api_cfg["token"] = token_value
+                        changed = True
+                    return changed
 
-                changed = False
-                if current != str_cookies:
-                    api_cfg["cookies"] = str_cookies
-                    changed = True
-
-                token_value = str(cookies.get("token") or "").strip()
-                if token_value and str(api_cfg.get("token") or "") != token_value:
-                    api_cfg["token"] = token_value
-                    changed = True
-
-                if not changed:
-                    return
-
-                if isinstance(self.config, dict):
+                changed = sett.edit("config", _apply)
+                if changed and isinstance(self.config, dict):
                     local_api = self.config.setdefault("playerok", {}).setdefault("api", {})
                     local_api["cookies"] = str_cookies
                     if token_value:
                         local_api["token"] = token_value
-
-                sett.set("config", config)
         except Exception as e:
             self.logger.debug(f"Не удалось сохранить обновлённые cookies Playerok: {e}")
 
     def _on_playerok_session_ended(self) -> None:
+        api_key_active = bool(str((self.config or {}).get("playerok", {}).get("api", {}).get("api_key") or "").strip())
+        if api_key_active:
+            self.logger.warning(
+                f"{Fore.LIGHTRED_EX}⚠️ API-ключ Playerok не принят (истёк или отозван). "
+                f"Выпустите новый ключ на playerok.com/api-keys."
+            )
+            self._prompt_cookie_recovery(vendor_title="", reason="api_key_invalid")
+            return
         self.logger.warning(
             f"{Fore.LIGHTRED_EX}⚠️ Сессия Playerok завершилась (Playerok отказал в продлении). "
-            f"Нужны свежие cookies."
+            f"Нужны свежие cookies или API-ключ."
         )
         self._prompt_cookie_recovery(vendor_title="", reason="session_ended")
 
@@ -469,27 +556,44 @@ class PlayerokBot:
             return
         self._last_antibot_prompt_ts = now_ts
 
-        recovery_kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [InlineKeyboardButton(text="📥 Отправить cookies", callback_data="playerok_recovery_open")],
-                [InlineKeyboardButton(text="❌ Отмена", callback_data="playerok_recovery_cancel")],
-            ]
-        )
-
-        details = "🍪 Нужны свежие cookies — обнови, и переподключусь."
-        if reason == "session_ended":
-            title = "⚠️ Сессия Playerok закончилась"
+        if reason == "api_key_invalid":
+            recovery_kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text="🔑 Ввести новый API-ключ", callback_data="playerok_auth_enter_api_key")],
+                    [InlineKeyboardButton(text="❌ Отмена", callback_data="playerok_recovery_cancel")],
+                ]
+            )
+            details = "🔑 API-ключ не принят — обнови ключ, и переподключусь."
+            title = "⚠️ API-ключ Playerok перестал работать"
             notify_text = (
-                "🍪 Playerok больше не принимает текущие cookies бота "
-                "(скорее всего, из аккаунта вышли на сайте).\n\n"
-                "Отправьте свежие cookies через Telegram — бот переподключится автоматически."
+                "🔑 Playerok отклонил текущий API-ключ (401 Unauthorized — ключ истёк или отозван).\n\n"
+                "Выпустите новый ключ на <a href=\"https://playerok.com/api-keys\">playerok.com/api-keys</a> "
+                "и нажмите кнопку ниже — бот переподключится автоматически."
             )
         else:
-            title = "⚠️ Требуется обновление cookies"
-            notify_text = (
-                f"⚠️ Обнаружена защита {vendor_title} при подключении к Playerok.\n\n"
-                "Нужно обновить cookies аккаунта через Telegram и повторить подключение."
+            recovery_kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text="🔑 Перейти на API-ключ (рекомендуется)", callback_data="playerok_auth_enter_api_key")],
+                    [InlineKeyboardButton(text="📥 Отправить cookies", callback_data="playerok_recovery_open")],
+                    [InlineKeyboardButton(text="❌ Отмена", callback_data="playerok_recovery_cancel")],
+                ]
             )
+            details = "🍪 Нужны свежие cookies или API-ключ — обнови, и переподключусь."
+            if reason == "session_ended":
+                title = "⚠️ Сессия Playerok закончилась"
+                notify_text = (
+                    "🍪 Playerok больше не принимает текущие cookies бота "
+                    "(скорее всего, из аккаунта вышли на сайте).\n\n"
+                    "Рекомендуем перейти на 🔑 <b>API-ключ</b> (cookies работают до 31.01.2027) "
+                    "или отправьте свежие cookies — бот переподключится автоматически."
+                )
+            else:
+                title = "⚠️ Требуется обновление авторизации"
+                notify_text = (
+                    f"⚠️ Обнаружена защита {esc(vendor_title)} при подключении к Playerok.\n\n"
+                    "Рекомендуем перейти на 🔑 <b>API-ключ</b> (он не зависит от cookies и браузерной защиты) "
+                    "или обновите cookies через Telegram."
+                )
 
         self._notify_startup_status(active=False, details=details)
         self._schedule_telegram_coroutine(
@@ -499,10 +603,61 @@ class PlayerokBot:
             )
         )
 
+    def _maybe_remind_api_key_migration(self) -> None:
+        """
+        Предлагает заменить cookies на API-ключ Playerok:
+        - 1 раз сразу после рестарта бота (как только готов Telegram);
+        - далее раз в неделю, пока до 31.01.2027 остаётся больше недели;
+        - когда остаётся неделя или меньше (≤ 7 дн.) — раз в день.
+        """
+        try:
+            config = sett.get("config") or {}
+            api_cfg = config.get("playerok", {}).get("api", {})
+            if str(api_cfg.get("api_key") or "").strip():
+                return
+            if not self.is_connected:
+                return
+
+            is_startup_prompt = not getattr(self, "_startup_api_key_reminder_sent", False)
+            now_ts = time.time()
+            if not is_startup_prompt and (now_ts - self._last_api_key_reminder_check < API_KEY_REMINDER_CHECK_SECONDS):
+                return
+
+            should_send, days_left = should_send_api_key_reminder(force=is_startup_prompt)
+            if not should_send:
+                self._last_api_key_reminder_check = now_ts
+                return
+
+            tg_bot = get_telegram_bot()
+            tg_loop = get_telegram_bot_loop()
+            if tg_bot is None or tg_loop is None:
+                return
+
+            self._startup_api_key_reminder_sent = True
+            self._last_api_key_reminder_check = now_ts
+            mark_api_key_reminder_sent()
+
+            title, body = build_api_key_reminder_content(days_left)
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text="🔑 Подключить API-ключ", callback_data="enter_api_key")],
+                    [InlineKeyboardButton(text="❌ Скрыть", callback_data="destroy")],
+                ]
+            )
+
+            self._schedule_telegram_coroutine(
+                tg_bot.log_event(
+                    text=log_text(title=title, text=body),
+                    kb=kb,
+                )
+            )
+        except Exception as e:
+            self.logger.debug(f"Не удалось проверить напоминание о переходе на API-ключ: {e}")
+
     def _try_connect(self) -> bool:
         self.config = sett.get("config")
         if not self._is_playerok_api_ready():
-            self.connection_error = "Ожидаю активацию Playerok: задайте cookies и User-Agent в Telegram."
+            self.connection_error = "Ожидаю активацию Playerok: задайте API-ключ (или cookies и User-Agent) в Telegram."
             self.is_connected = False
             self.account = None
             self.playerok_account = None
@@ -510,6 +665,7 @@ class PlayerokBot:
 
         try:
             api_cfg = self.config["playerok"]["api"]
+            api_key_value = str(api_cfg.get("api_key") or "").strip()
             cookies_value = str(api_cfg.get("cookies") or "").strip()
             token_value = str(api_cfg.get("token") or "").strip()
             if not token_value:
@@ -519,6 +675,7 @@ class PlayerokBot:
                 self._cookies_base = cookies_value
 
             self.account = Account(
+                api_key=api_key_value,
                 token=token_value,
                 cookies=cookies_value,
                 user_agent=api_cfg["user_agent"],
@@ -540,22 +697,26 @@ class PlayerokBot:
                     pass
 
             proxy_status = "с прокси" if self.config["playerok"]["api"]["proxy"] else "без прокси"
-            self.logger.info(f"{Fore.GREEN}✅ Подключено к Playerok ({proxy_status})")
+            auth_mode = f"API-ключ {mask_api_key(api_key_value)}" if api_key_value else "cookies"
+            self.logger.info(f"{Fore.GREEN}✅ Подключено к Playerok ({auth_mode}, {proxy_status})")
             active_details = f"👤 @{self.account.username} — погнали работать! 🚀"
             self._notify_startup_status(active=True, details=active_details)
             self.start_product_history_import()
+            if not api_key_value:
+                self._maybe_remind_api_key_migration()
             return True
         except Exception as e:
-            self.logger.error(f"{Fore.LIGHTRED_EX}❌ Не удалось подключиться к Playerok: {e}")
-            self.connection_error = str(e)
+            self.logger.error(f"{Fore.LIGHTRED_EX}❌ Не удалось подключиться к Playerok: {safe_error(e)}")
+            self.connection_error = safe_error(e)
             self.is_connected = False
             self.account = None
             self.playerok_account = None
+            api_key_value = str((self.config or {}).get("playerok", {}).get("api", {}).get("api_key") or "").strip()
             is_antibot_error, vendor_title = self._detect_antibot_connect_error(e)
             if is_antibot_error:
                 self._prompt_cookie_recovery(vendor_title, reason="antibot")
             elif isinstance(e, plapi_exceptions.UnauthorizedError):
-                self._prompt_cookie_recovery("", reason="session_ended")
+                self._prompt_cookie_recovery("", reason="api_key_invalid" if api_key_value else "session_ended")
             return False
 
     def get_chat_by_id(self, chat_id: str) -> Chat:
@@ -992,8 +1153,61 @@ class PlayerokBot:
 
         return self._send_with_retries(
             lambda: self.account.send_message(chat_id, text, photo_file_path, mark_chat_as_read=False),
-            chat_id, text, max_attempts,
+            chat_id, text, max_attempts, has_media=bool(photo_file_path),
         )
+
+    def _remember_sent(self, chat_id: str, message: Any) -> None:
+        msg_id = getattr(message, "id", None)
+        if not msg_id:
+            return
+        with self._sent_ids_lock:
+            self._sent_ids.setdefault(chat_id, deque(maxlen=30)).append(msg_id)
+
+    def _find_sent_message(
+        self,
+        chat_id: str,
+        text: str | None,
+        has_media: bool,
+        started: float,
+    ) -> types.ChatMessage | None:
+        """Проверяет последние 10 сообщений чата: вдруг сообщение уже дошло до Playerok, несмотря на таймаут."""
+        if self.account is None:
+            return None
+        try:
+            messages = self.account.get_chat_messages(chat_id, 10).messages
+        except Exception as check_err:
+            self.logger.debug(f"Не удалось проверить чат {chat_id} после сбоя отправки: {safe_error(check_err)}")
+            return None
+
+        with self._sent_ids_lock:
+            known_ids = set(self._sent_ids.get(chat_id, ()))
+
+        clock_offset = float(getattr(self.account, "clock_offset", 0.0) or 0.0)
+        cutoff = started + clock_offset - SENT_LOOKBACK
+        expected_text = _norm_text(text) if text else ""
+        my_id = getattr(self.account, "id", None)
+
+        for msg in messages:
+            if not msg or not getattr(msg, "id", None) or msg.id in known_ids:
+                continue
+            msg_user_id = getattr(getattr(msg, "user", None), "id", None)
+            if my_id and msg_user_id and msg_user_id != my_id:
+                continue
+            msg_ts = _iso_timestamp(getattr(msg, "created_at", None))
+            if msg_ts is not None and msg_ts < cutoff:
+                continue
+            msg_text = _norm_text(getattr(msg, "text", None))
+            if expected_text:
+                if msg_text != expected_text:
+                    continue
+            elif has_media:
+                has_attach = bool(getattr(msg, "file", None)) or bool(
+                    getattr(getattr(msg, "images", None), "image_list", None)
+                )
+                if not has_attach:
+                    continue
+            return msg
+        return None
 
     # Сразу после первой покупки у продавца Playerok может ответить NOT_FOUND на сообщение
     # в новый чат: сделка уже пришла, а чат появляется в базе Playerok через несколько секунд.
@@ -1016,27 +1230,64 @@ class PlayerokBot:
         time.sleep(delay)
         return True
 
-    def _send_with_retries(self, send_func, chat_id: str, text: str | None, max_attempts: int = 3):
+    def _send_with_retries(
+        self,
+        send_func,
+        chat_id: str,
+        text: str | None,
+        max_attempts: int = 3,
+        has_media: bool = False,
+    ):
         ix = 0
         not_found_retries = 0
+        started = time.time()
+        last_err: Exception | None = None
         while ix < max_attempts:
             try:
                 # mark_chat_as_read=False: чат уже помечен в send_message
-                return send_func()
-            except plapi_exceptions.RequestFailedError as e:
-                self.logger.error(f'Ошибка при отправке соощения\n{e}\n{ix+1}/{max_attempts} попытка')
-                ix += 1
-                time.sleep(4)
-                continue
+                sent = send_func()
+                self._remember_sent(chat_id, sent)
+                return sent
+            except (plapi_exceptions.UnauthorizedError, plapi_exceptions.CloudflareDetectedException) as e:
+                last_err = e
+                break
             except Exception as e:
+                last_err = e
                 if self._wait_if_chat_not_found(e, chat_id, not_found_retries):
                     not_found_retries += 1
                     continue
-                text = text.replace('\n', '').strip() if text else 'БЕЗ ТЕКСТА'
-                self.logger.error(f"{Fore.LIGHTRED_EX}Ошибка при отправке сообщения {Fore.LIGHTWHITE_EX}«{text}» {Fore.LIGHTRED_EX}в чат {Fore.LIGHTWHITE_EX}{chat_id} {Fore.LIGHTRED_EX}: {Fore.WHITE}{e}")
-                return
-        text = text.replace('\n', '').strip() if text else "БЕЗ ТЕКСТА"
-        self.logger.error(f"{Fore.LIGHTRED_EX}Не удалось отправить сообщение {Fore.LIGHTWHITE_EX}«{text}» {Fore.LIGHTRED_EX}в чат {Fore.LIGHTWHITE_EX}{chat_id}")
+                if _maybe_delivered(e):
+                    # Ответ не пришёл, но сообщение могло дойти — проверяем чат, чтобы не задвоить
+                    time.sleep(2)
+                    found = self._find_sent_message(chat_id, text, has_media, started)
+                    if found is not None:
+                        self.logger.info(
+                            f"Сообщение в чат {chat_id} дошло, хотя Playerok не ответил ({safe_error(e)})"
+                        )
+                        self._remember_sent(chat_id, found)
+                        return found
+                    ix += 1
+                    if ix < max_attempts:
+                        self.logger.warning(
+                            f"⚠️ Сбой при отправке сообщения в чат {chat_id} ({safe_error(e)}), "
+                            f"в чате его нет — повтор {ix + 1}/{max_attempts}"
+                        )
+                        time.sleep(2)
+                        continue
+                    break
+                if isinstance(e, plapi_exceptions.RequestFailedError):
+                    self.logger.error(f'Ошибка при отправке сообщения\n{safe_error(e)}\n{ix + 1}/{max_attempts} попытка')
+                    ix += 1
+                    if ix < max_attempts:
+                        time.sleep(4)
+                    continue
+                break
+        preview = text.replace('\n', '').strip() if text else 'БЕЗ ТЕКСТА'
+        self.logger.error(
+            f"{Fore.LIGHTRED_EX}Не удалось отправить сообщение {Fore.LIGHTWHITE_EX}«{preview}» "
+            f"{Fore.LIGHTRED_EX}в чат {Fore.LIGHTWHITE_EX}{chat_id}{Fore.LIGHTRED_EX}: {Fore.WHITE}{safe_error(last_err)}"
+        )
+        return None
 
     def _send_message_with_images(self, chat_id: str, text: str, images: list[str | bytes], max_attempts: int = 3):
         """
@@ -1067,26 +1318,39 @@ class PlayerokBot:
 
         if new_way_error is None:
             ix = 0
+            started = time.time()
             while ix < max_attempts:
                 try:
                     sent = self.account.send_message(chat_id, text or None, image_ids=image_ids, mark_chat_as_read=False)
+                    self._remember_sent(chat_id, sent)
                     return self._check_attached_images(chat_id, text, images, sent, max_attempts)
-                except plapi_exceptions.RequestFailedError as e:
-                    # Сервер ответил ошибкой — сообщение не создано, можно повторить
+                except (plapi_exceptions.UnauthorizedError, plapi_exceptions.CloudflareDetectedException) as e:
                     new_way_error = e
-                    ix += 1
-                    if ix < max_attempts:
-                        time.sleep(4)
+                    break
                 except Exception as e:
                     new_way_error = e
                     if self._wait_if_chat_not_found(e, chat_id, not_found_retries):
                         not_found_retries += 1
                         continue
+                    if _maybe_delivered(e):
+                        time.sleep(2)
+                        found = self._find_sent_message(chat_id, text, True, started)
+                        if found is not None:
+                            self.logger.info(
+                                f"Сообщение с картинками в чат {chat_id} дошло, хотя Playerok не ответил ({safe_error(e)})"
+                            )
+                            self._remember_sent(chat_id, found)
+                            return self._check_attached_images(chat_id, text, images, found, max_attempts)
+                    if isinstance(e, (plapi_exceptions.RequestFailedError, plapi_exceptions.RequestOutcomeUnknownError, plapi_exceptions.CurlTimeoutError)):
+                        ix += 1
+                        if ix < max_attempts:
+                            time.sleep(4)
+                        continue
                     break
 
         self.logger.warning(
             f"{Fore.YELLOW}Не удалось отправить картинки ({len(images)} шт.) одним сообщением в чат {chat_id}: "
-            f"{new_way_error}. Отправляю их по одной старым способом"
+            f"{safe_error(new_way_error)}. Отправляю их по одной старым способом"
         )
         last_image_message = None
         failed_images = 0
@@ -1256,6 +1520,20 @@ class PlayerokBot:
             except Exception:
                 full_item = item
 
+            if getattr(full_item, "keep_in_sale", None):
+                self.logger.info(
+                    f"{Fore.LIGHTWHITE_EX}«{item_name or full_item.id}» {Fore.WHITE}— включено «Оставлять в продаже», "
+                    "восстанавливать не нужно"
+                )
+                return False
+
+            lost_fields = getattr(full_item, "unparsed_fields", ())
+            if lost_fields:
+                self.logger.warning(
+                    f"{Fore.YELLOW}Товар «{item_name or full_item.id}» прочитан частично "
+                    f"(поля: {', '.join(lost_fields)}) — продолжаю публикацию без пересоздания лота"
+                )
+
             time.sleep(1)
             item_price = getattr(full_item, "raw_price", None)
             if item_price is None:
@@ -1289,7 +1567,7 @@ class PlayerokBot:
         except Exception as e:
             self.logger.error(
                 f"{Fore.LIGHTRED_EX}При восстановлении предмета «{item_name or getattr(item, 'id', '?')}» "
-                f"произошла ошибка: {Fore.WHITE}{e}"
+                f"произошла ошибка: {Fore.WHITE}{safe_error(e)}"
             )
             return False
 
@@ -1310,7 +1588,63 @@ class PlayerokBot:
                 self.restore_item(item)
                 time.sleep(0.5)
         except Exception as e:
-            self.logger.error(f"{Fore.LIGHTRED_EX}Ошибка при восстановлении истёкших предметов: {Fore.WHITE}{e}")
+            self.logger.error(f"{Fore.LIGHTRED_EX}Ошибка при восстановлении истёкших предметов: {Fore.WHITE}{safe_error(e)}")
+
+    def _sold_item(self, item_id: str | None, slug: str | None):
+        """
+        Получает товар по id; если в сделке оказалась копия товара со своим id
+        (Playerok возвращает NOT_FOUND), ищет исходное объявление по slug.
+        """
+        if not self.account:
+            return None
+        clean_id = str(item_id or "").strip() or None
+        clean_slug = str(slug or "").strip() or None
+        if clean_id:
+            try:
+                return self.account.get_item(id=clean_id)
+            except plapi_exceptions.RequestError as e:
+                code = str(getattr(e, "error_code", "") or "").upper()
+                if not clean_slug or code not in ("NOT_FOUND", "ITEM_NOT_FOUND"):
+                    raise
+                return self.account.get_item(slug=clean_slug)
+        if clean_slug:
+            return self.account.get_item(slug=clean_slug)
+        return None
+
+    def _enqueue_after_sale_restore(self, item: Item):
+        """Ставит проданный товар в единую очередь автовосстановления без дублей и гонок."""
+        dedup_key = str(
+            getattr(item, "id", None)
+            or getattr(item, "slug", None)
+            or getattr(item, "name", None)
+            or ""
+        ).strip()
+        with self._after_sale_lock:
+            if dedup_key and dedup_key in self._after_sale_pending:
+                self.logger.debug(f"Товар «{getattr(item, 'name', dedup_key)}» уже в очереди автовосстановления")
+                return
+            if dedup_key:
+                self._after_sale_pending.add(dedup_key)
+            if not self._after_sale_worker_started:
+                self._after_sale_worker_started = True
+                self._start_daemon_thread(self._after_sale_worker, name="after-sale-restore")
+        self._after_sale_queue.put((dedup_key, item))
+
+    def _after_sale_worker(self):
+        while True:
+            dedup_key, item = self._after_sale_queue.get()
+            try:
+                self.restore_last_sold_item(item)
+            except Exception as e:
+                self.logger.error(
+                    f"{Fore.LIGHTRED_EX}Ошибка в очереди автовосстановления «{getattr(item, 'name', '?')}»: "
+                    f"{Fore.WHITE}{safe_error(e)}"
+                )
+            finally:
+                if dedup_key:
+                    with self._after_sale_lock:
+                        self._after_sale_pending.discard(dedup_key)
+                self._after_sale_queue.task_done()
 
     def _kept_in_sale_lot(self, item_name: str | None):
         """
@@ -1343,61 +1677,106 @@ class PlayerokBot:
         """
         if not self.is_connected or self.account is None:
             return
-        try:
-            kept_lot = self._kept_in_sale_lot(item.name)
-        except Exception as e:
-            kept_lot = None
-            self.logger.warning(
-                f"Не удалось проверить «Оставлять в продаже» у товара {item.name}: {e} — восстанавливаю как обычно"
-            )
-        if kept_lot is not None:
-            self.logger.info(
-                f"{Fore.LIGHTWHITE_EX}«{item.name}» {Fore.WHITE}— включено «Оставлять в продаже», "
-                f"лот остался в продаже, восстанавливать не нужно"
-            )
-            return
-        try:
-            profile = None
-            for i in range(5):
+
+        item_id = getattr(item, "id", None)
+        item_slug = getattr(item, "slug", None)
+        item_name = str(getattr(item, "name", "") or "")
+
+        # Быстрый точный поиск по id (с фолбэком по slug для копий товара) — не путает лоты с одинаковым названием
+        target_item = None
+        if item_id or item_slug:
+            for attempt in range(3):
                 try:
-                    profile = self.account.get_user(id=self.account.id)
-                    break
+                    loaded = self._sold_item(item_id, item_slug)
+                    if loaded is not None:
+                        if getattr(loaded, "keep_in_sale", None):
+                            self.logger.info(
+                                f"{Fore.LIGHTWHITE_EX}«{item_name or loaded.id}» {Fore.WHITE}— включено «Оставлять в продаже», "
+                                f"лот остался в продаже, восстанавливать не нужно"
+                            )
+                            return
+                        if getattr(loaded, "status", None) is ItemStatuses.SOLD:
+                            target_item = loaded
+                            break
                 except Exception as e:
-                    if i == 4:
-                        raise e
+                    self.logger.debug(
+                        f"Прямой поиск проданного товара «{item_name or item_id}» "
+                        f"(попытка {attempt + 1}/3): {safe_error(e)}"
+                    )
+                if attempt < 2:
                     time.sleep(3)
 
-            attempts = 6
-            attempts_delay = 4
-            _item = []
-            for i in range(attempts):
-                items = profile.get_items(count=24, statuses=[ItemStatuses.SOLD]).items
-                _item = [profile_item for profile_item in items if profile_item.name == item.name]
-                if _item:
-                    break
-                # Проданный товар появляется в списке не сразу — промежуточные попытки не шумят в консоли
-                self.logger.debug(
-                    f'Не нашёл товар {item.name} для востановления на нашём аккаунте, '
-                    f'попытка {i + 1}/{attempts}'
-                )
-                time.sleep((i+1) * attempts_delay)
-
-            if len(_item) <= 0:
-                self.logger.error(f'Не нашёл товар {item.name} для востановления на нашём аккаунте')
-                return
+        if target_item is None:
             try:
-                item: types.MyItem = self.account.get_item(_item[0].id)
-            except:
-                item = _item[0]
+                kept_lot = self._kept_in_sale_lot(item_name)
+            except Exception as e:
+                kept_lot = None
+                self.logger.warning(
+                    f"Не удалось проверить «Оставлять в продаже» у товара {item_name}: {safe_error(e)} — восстанавливаю как обычно"
+                )
+            if kept_lot is not None:
+                self.logger.info(
+                    f"{Fore.LIGHTWHITE_EX}«{item_name}» {Fore.WHITE}— включено «Оставлять в продаже», "
+                    f"лот остался в продаже, восстанавливать не нужно"
+                )
+                return
 
+        try:
+            if target_item is None:
+                profile = None
+                for i in range(5):
+                    try:
+                        profile = self.account.get_user(id=self.account.id)
+                        break
+                    except Exception as e:
+                        if i == 4:
+                            raise e
+                        time.sleep(3)
+
+                attempts = 6
+                attempts_delay = 4
+                _item = []
+                for i in range(attempts):
+                    items = profile.get_items(count=24, statuses=[ItemStatuses.SOLD]).items
+                    _item = [profile_item for profile_item in items if profile_item.name == item_name]
+                    if _item:
+                        break
+                    # Проданный товар появляется в списке не сразу — промежуточные попытки не шумят в консоли
+                    self.logger.debug(
+                        f'Не нашёл товар {item_name} для востановления на нашём аккаунте, '
+                        f'попытка {i + 1}/{attempts}'
+                    )
+                    time.sleep((i + 1) * attempts_delay)
+
+                if len(_item) <= 0:
+                    self.logger.error(f'Не нашёл товар {item_name} для востановления на нашём аккаунте')
+                    return
+                try:
+                    target_item = self.account.get_item(_item[0].id)
+                except Exception:
+                    target_item = _item[0]
+
+            if getattr(target_item, "keep_in_sale", None):
+                self.logger.info(
+                    f"{Fore.LIGHTWHITE_EX}«{target_item.name}» {Fore.WHITE}— включено «Оставлять в продаже», "
+                    f"лот остался в продаже, восстанавливать не нужно"
+                )
+                return
+
+            lost_fields = getattr(target_item, "unparsed_fields", ())
+            if lost_fields:
+                self.logger.warning(
+                    f"{Fore.YELLOW}Товар «{target_item.name}» прочитан частично "
+                    f"(поля: {', '.join(lost_fields)}) — продолжаю публикацию без пересоздания лота"
+                )
 
             priority_statuses = None
             for i in range(5):
                 try:
-                    item_price = getattr(item, "raw_price", None)
+                    item_price = getattr(target_item, "raw_price", None)
                     if item_price is None:
-                        item_price = item.price
-                    priority_statuses = self.account.get_item_priority_statuses(item.id, item_price)
+                        item_price = getattr(target_item, "price", 0)
+                    priority_statuses = self.account.get_item_priority_statuses(target_item.id, item_price)
                     break
                 except Exception as e:
                     if i == 4:
@@ -1407,34 +1786,36 @@ class PlayerokBot:
             if not priority_statuses:
                 raise Exception('Нету статусов приоритета у предмета!')
 
-            try: priority_status = [status for status in priority_statuses if status.type is PriorityTypes.DEFAULT or status.price == 0][0]
-            except IndexError: priority_status = [status for status in priority_statuses][0]
+            try:
+                priority_status = [status for status in priority_statuses if status.type is PriorityTypes.DEFAULT or status.price == 0][0]
+            except IndexError:
+                priority_status = [status for status in priority_statuses][0]
 
             new_item = None
             publish_attempts = 3
             publish_delay = 3
             for i in range(publish_attempts):
                 try:
-                    new_item = self.account.publish_item(item.id, priority_status.id)
+                    new_item = self.account.publish_item(target_item.id, priority_status.id)
                     if new_item:
                         break
                     time.sleep(publish_delay)
                 except Exception as e:
                     self.logger.error(
-                        f"{Fore.LIGHTRED_EX}Неудачная попытка востановления предмета {i+1}/{publish_attempts} «{item.name}» произошла ошибка: {Fore.WHITE}{e}")
+                        f"{Fore.LIGHTRED_EX}Неудачная попытка востановления предмета {i+1}/{publish_attempts} «{target_item.name}» произошла ошибка: {Fore.WHITE}{safe_error(e)}")
                     time.sleep(publish_delay)
 
             if new_item is None:
-                self.logger.error(f"{Fore.LIGHTRED_EX}Не удалось восстановить предмет «{item.name}»: все попытки публикации не удались")
+                self.logger.error(f"{Fore.LIGHTRED_EX}Не удалось восстановить предмет «{target_item.name}»: все попытки публикации не удались")
             elif new_item.status is ItemStatuses.PENDING_APPROVAL or new_item.status is ItemStatuses.APPROVED:
-                self.logger.info(f"{Fore.LIGHTWHITE_EX}«{item.name}» {Fore.WHITE}— {Fore.YELLOW}товар восстановлен")
+                self.logger.info(f"{Fore.LIGHTWHITE_EX}«{target_item.name}» {Fore.WHITE}— {Fore.YELLOW}товар восстановлен")
                 # Учитываем стоимость автовосстановления (если цена статуса доступна).
                 if getattr(priority_status, "price", None) is not None:
-                    self._record_raise_async(priority_status.price, item.name)
+                    self._record_raise_async(priority_status.price, target_item.name)
             else:
                 self.logger.error(f"{Fore.LIGHTRED_EX}Не удалось восстановить предмет «{new_item.name}». Его статус: {Fore.WHITE}{new_item.status.name}")
         except Exception as e:
-            self.logger.error(f"{Fore.LIGHTRED_EX}При восстановлении предмета «{item.name}» произошла ошибка: {Fore.WHITE}{e}")
+            self.logger.error(f"{Fore.LIGHTRED_EX}При восстановлении предмета «{item_name or getattr(item, 'id', '?')}» произошла ошибка: {Fore.WHITE}{safe_error(e)}")
 
     async def _auto_raise_packs_tick(self):
         """Один круг автоподнятия в режиме «Паки»: каждый пак поднимает свои лоты по своему расписанию."""
@@ -1869,6 +2250,7 @@ class PlayerokBot:
             set_stats(self.stats)  # Сохраняем время первого запуска
 
         def refresh_loop():
+            last_api_key = self.config["playerok"]["api"].get("api_key", "")
             last_token = self.config["playerok"]["api"]["token"]
             last_cookies = self.config["playerok"]["api"].get("cookies", "")
             last_proxy = self.config["playerok"]["api"]["proxy"]
@@ -1953,6 +2335,7 @@ class PlayerokBot:
                         self.config = new_config
 
                         api_cfg = self.config["playerok"]["api"]
+                        current_api_key = api_cfg.get("api_key", "")
                         current_token = api_cfg.get("token", "")
                         current_cookies = api_cfg.get("cookies", "")
                         current_proxy = api_cfg.get("proxy", "")
@@ -1969,12 +2352,13 @@ class PlayerokBot:
                             last_cookies = current_cookies
                             last_token = current_token
 
+                        api_key_changed = current_api_key != last_api_key
                         token_changed = current_token != last_token
                         cookies_changed = current_cookies != last_cookies
                         proxy_changed = current_proxy != last_proxy
                         ua_changed = current_ua != last_ua
 
-                        if token_changed or cookies_changed or proxy_changed or ua_changed:
+                        if api_key_changed or token_changed or cookies_changed or proxy_changed or ua_changed:
                             self.logger.info(f"{Fore.CYAN}🔄 Обнаружены изменения настроек, переподключаемся...")
 
                             success, msg = self.reconnect()
@@ -1987,7 +2371,7 @@ class PlayerokBot:
                                         tg_bot.log_event(
                                             text=log_text(
                                                 title=f"{emoji} Переподключение к Playerok",
-                                                text=msg
+                                                text=esc(msg),
                                             )
                                         ),
                                         get_telegram_bot_loop()
@@ -1996,10 +2380,13 @@ class PlayerokBot:
                                 self.logger.error(f"Ошибка отправки уведомления: {e}")
 
                             refreshed_api = self.config["playerok"]["api"]
+                            last_api_key = refreshed_api.get("api_key", "")
                             last_token = refreshed_api.get("token", "")
                             last_cookies = refreshed_api.get("cookies", "")
                             last_proxy = refreshed_api.get("proxy", "")
                             last_ua = refreshed_api.get("user_agent", "")
+
+                    self._maybe_remind_api_key_migration()
 
                     if sett.get("messages") != self.messages:
                         self.messages = sett.get("messages")
@@ -2029,7 +2416,7 @@ class PlayerokBot:
                         alert_text = (
                             "⚠️ <b>Проблемы с подключением к Playerok</b>\n\n"
                             "Бот фиксирует серию фатальных ошибок запросов.\n"
-                            "Возможны проблемы на стороне Playerok или с вашим токеном/прокси.\n\n"
+                            "Возможны проблемы на стороне Playerok или с вашим API-ключом/токеном/прокси.\n\n"
                             f"<b>Стабильность за {window_minutes} минут:</b> {escape(circles)} <b>{level}/5</b>\n"
                             f"<b>Ошибки:</b> {errors_10m}\n"
                             f"<b>Фатальный стрик:</b> {fatal_streak}"
@@ -2067,6 +2454,7 @@ class PlayerokBot:
                     acc = self.account
                     has_active_refresh = (
                         acc is not None
+                        and not getattr(acc, "api_key", None)
                         and bool(acc._refresh_token())
                         and getattr(acc, "_refresh_blocked_until", 0.0) != float("inf")
                     )
@@ -2078,7 +2466,7 @@ class PlayerokBot:
                             "ждём автоматического продления сессии)"
                         )
                 except Exception as e:
-                    self.logger.warning(f"Не удалось обновить данные аккаунта: {e}")
+                    self.logger.warning(f"Не удалось обновить данные аккаунта: {safe_error(e)}")
 
         def check_banned_loop():
             while True:
@@ -2112,6 +2500,12 @@ class PlayerokBot:
             return
 
         msg_text = event.message.text if event.message.text else ""
+        user_role = getattr(event.message.user, "role", None)
+        staff_role_label = {
+            UserTypes.POSTMODERATOR: "👮 Постмодератор",
+            UserTypes.SECURITY: "🛡 Служба безопасности",
+            UserTypes.MODERATOR: "👮 Модератор",
+        }.get(user_role)
 
         tg_logging_events = self.config["playerok"]["tg_logging"].get("events", {})
         if (
@@ -2120,7 +2514,10 @@ class PlayerokBot:
             or tg_logging_events.get("new_system_message", True))
         ):
             do = False
-            is_system_user = event.message.user.username in ["Playerok.com", "Поддержка"]
+            is_system_user = (
+                event.message.user.username in ["Playerok.com", "Поддержка"]
+                or staff_role_label is not None
+            )
 
             if tg_logging_events.get("new_user_message", True) and not is_system_user:
                 do = True
@@ -2137,21 +2534,32 @@ class PlayerokBot:
                     title_emoji = emoji
                     text = formatted_msg
                 else:
-                    # Обычное сообщение или сообщение поддержки
-                    title_emoji = "🆘" if is_system_user else "💌"
-                    user_emoji = "🆘" if is_system_user else "👤"
-                    text = f"{user_emoji} <b>{event.message.user.username}:</b> "
-                    text += msg_text
-                    text += f'<b><a href="{event.message.file.url}">{event.message.file.filename}</a></b>' if event.message.file else ""
+                    # Обычное сообщение или сообщение поддержки / администрации
+                    if user_role is UserTypes.SECURITY:
+                        title_emoji = "🛡"
+                        user_emoji = "🛡"
+                    elif user_role in (UserTypes.POSTMODERATOR, UserTypes.MODERATOR):
+                        title_emoji = "👮"
+                        user_emoji = "👮"
+                    else:
+                        title_emoji = "🆘" if is_system_user else "💌"
+                        user_emoji = "🆘" if is_system_user else "👤"
+                    role_suffix = f" <i>({staff_role_label})</i>" if staff_role_label else ""
+                    text = f"{user_emoji} <b>{esc(event.message.user.username)}</b>{role_suffix}<b>:</b> "
+                    text += esc(msg_text)
+                    if event.message.file:
+                        file_url = esc(event.message.file.url)
+                        file_name = esc(event.message.file.filename or "файл")
+                        text += f'<b><a href="{file_url}">{file_name}</a></b>'
 
                 if event.message.images:
                     for ix, image in enumerate(event.message.images.image_list):
-                        text += f'\n<a href="{image.url}">Приложенное фото {ix+1}</a>'
+                        text += f'\n<a href="{esc(image.url)}">Приложенное фото {ix+1}</a>'
 
                 asyncio.run_coroutine_threadsafe(
                     get_telegram_bot().log_event(
                         text=log_text(
-                            title=f'{title_emoji} Новое сообщение в <a href="https://playerok.com/chats/{event.chat.id}">чате</a>',
+                            title=f'{title_emoji} Новое сообщение в <a href="https://playerok.com/chats/{esc(event.chat.id)}">чате</a>',
                             text=text.strip()
                         ),
                         kb=log_new_mess_kb(event.message.user.username, event.chat.id)
@@ -2223,9 +2631,9 @@ class PlayerokBot:
                         asyncio.run_coroutine_threadsafe(
                             get_telegram_bot().log_event(
                                 text=log_text(
-                                    title=f'⌨️ Получена команда в <a href="https://playerok.com/chats/{event.chat.id}">чате</a>',
-                                    text=f"<b>🤖 Команда:</b> {msg_text}\n"
-                                         f"<b>👤 Пользователь:</b> {event.message.user.username}"
+                                    title=f'⌨️ Получена команда в <a href="https://playerok.com/chats/{esc(event.chat.id)}">чате</a>',
+                                    text=f"<b>🤖 Команда:</b> {esc(msg_text)}\n"
+                                         f"<b>👤 Пользователь:</b> {esc(event.message.user.username)}"
                                 )
                             ),
                             get_telegram_bot_loop()
@@ -2308,10 +2716,10 @@ class PlayerokBot:
             and self.config["playerok"]["tg_logging"].get("events", {}).get("auto_delivery", True)
         )
 
-    def _send_auto_delivery_log(self, title: str, text: str):
+    def _send_auto_delivery_log(self, title: str, text: str, kb: InlineKeyboardMarkup | None = None):
         try:
             asyncio.run_coroutine_threadsafe(
-                get_telegram_bot().log_event(text=log_text(title=title, text=text)),
+                get_telegram_bot().log_event(text=log_text(title=title, text=text), kb=kb),
                 get_telegram_bot_loop()
             )
         except Exception as e:
@@ -2326,24 +2734,51 @@ class PlayerokBot:
             self.logger.warning(f"Авто-выдача «{keyphrases}»: не найдены файлы картинок {', '.join(lost)} — отправлю без них")
         return existing_image_paths(refs)
 
-    def _run_auto_delivery(self, event: NewDealEvent):
-        auto_deliveries = normalize_auto_deliveries(self.auto_deliveries)
-        matched_delivery_index = None
-        matched_phrase = None
+    def _run_auto_delivery(self, event: NewDealEvent) -> str:
+        """
+        Выполняет авто-выдачу для новой сделки.
 
+        Возвращает статус:
+        - ``"sent"`` — выдача успешно отправлена покупателю;
+        - ``"failed"`` — правило сработало, но отправка не удалась (или пустое сообщение);
+        - ``"out_of_stock"`` — в мультивыдаче закончились товары;
+        - ``"not_matched"`` — ни одно включённое правило не подошло к товару.
+        """
+        latest_raw = sett.get("auto_deliveries")
+        auto_deliveries = normalize_auto_deliveries(latest_raw if latest_raw is not None else self.auto_deliveries)
+        self.auto_deliveries = auto_deliveries
+
+        matches: list[tuple[int, str, dict]] = []
         for idx, auto_delivery in enumerate(auto_deliveries):
             if not auto_delivery.get("enabled", True):
                 continue
             phrase = match_auto_delivery_keyphrase(event.deal.item.name, auto_delivery.get("keyphrases", []))
             if phrase:
-                matched_delivery_index = idx
-                matched_phrase = phrase
-                break
+                matches.append((idx, phrase, auto_delivery))
 
-        if matched_delivery_index is None:
-            return
+        if not matches:
+            return "not_matched"
 
-        matched_delivery = auto_deliveries[matched_delivery_index]
+        multi_matches = [m for m in matches if m[2].get("kind") == AUTO_DELIVERY_KIND_MULTI]
+        if len(multi_matches) > 1:
+            self.logger.warning(
+                f"Найдено {len(multi_matches)} пересекающихся включённых мультивыдач для товара «{event.deal.item.name}»"
+            )
+            if self._auto_delivery_log_enabled():
+                phrases_list = ", ".join(esc(m[1]) for m in multi_matches)
+                self._send_auto_delivery_log(
+                    "⚠️ Конфликт правил мультивыдачи",
+                    f"Товар <b>{esc(event.deal.item.name or '—')}</b> совпал сразу с несколькими "
+                    f"активными мультивыдачами (<code>{phrases_list}</code>).\n"
+                    "<i>Оставьте на один товар только одну включённую мультивыдачу.</i>",
+                )
+            with_stock = [m for m in multi_matches if m[2].get("items")]
+            matched_delivery_index, matched_phrase, matched_delivery = (
+                with_stock[0] if with_stock else multi_matches[0]
+            )
+        else:
+            matched_delivery_index, matched_phrase, matched_delivery = matches[0]
+
         buyer_username = getattr(event.deal.user, "username", None)
         template_values = dict(
             username=buyer_username,
@@ -2367,39 +2802,88 @@ class PlayerokBot:
         )
 
         if matched_delivery.get("kind") == AUTO_DELIVERY_KIND_MULTI:
-            items = matched_delivery.get("items", [])
+            target_keyphrases = list(matched_delivery.get("keyphrases", []))
+            pop_result: dict[str, Any] = {
+                "issued_item": None,
+                "remaining": 0,
+                "delivery": matched_delivery,
+            }
 
-            if not items:
+            def _pop_multi_item(current_raw):
+                current_list = normalize_auto_deliveries(current_raw if current_raw is not None else [])
+                target_idx = None
+                if (
+                    0 <= matched_delivery_index < len(current_list)
+                    and current_list[matched_delivery_index].get("kind") == AUTO_DELIVERY_KIND_MULTI
+                    and current_list[matched_delivery_index].get("keyphrases") == target_keyphrases
+                ):
+                    target_idx = matched_delivery_index
+                else:
+                    for i, entry in enumerate(current_list):
+                        if (
+                            entry.get("enabled", True)
+                            and entry.get("kind") == AUTO_DELIVERY_KIND_MULTI
+                            and match_auto_delivery_keyphrase(event.deal.item.name, entry.get("keyphrases", []))
+                        ):
+                            target_idx = i
+                            break
+                if target_idx is None:
+                    return current_list
+                entry = current_list[target_idx]
+                pop_result["delivery"] = entry
+                entry_items = entry.get("items", [])
+                if not entry_items:
+                    pop_result["issued_item"] = None
+                    pop_result["remaining"] = 0
+                    return current_list
+                pop_result["issued_item"] = entry_items.pop(0)
+                entry["issued_total"] = int(entry.get("issued_total", 0)) + 1
+                entry["issued_current_batch"] = int(entry.get("issued_current_batch", 0)) + 1
+                pop_result["remaining"] = len(entry_items)
+                return current_list
+
+            updated_deliveries = sett.edit("auto_deliveries", _pop_multi_item)
+            self.auto_deliveries = normalize_auto_deliveries(updated_deliveries)
+            issued_item = pop_result["issued_item"]
+            remaining = pop_result["remaining"]
+            matched_delivery = pop_result["delivery"]
+            multi_image_refs = list(matched_delivery.get("images") or [])
+            multi_format = str(matched_delivery.get("format") or "")
+
+            if issued_item is None:
                 out_of_stock_message = "❌ Товар закончился. Напишите продавцу в чат."
                 self.send_message(event.chat.id, out_of_stock_message)
                 self.logger.warning(f'Мультивыдача пуста для сделки {event.deal.id}')
-                add_delivery_record(
+                rec = add_delivery_record(
                     status=DELIVERY_STATUS_OUT_OF_STOCK, kind=AUTO_DELIVERY_KIND_MULTI,
-                    message=out_of_stock_message, remaining=0, **history_base,
+                    message=out_of_stock_message, remaining=0,
+                    images=multi_image_refs, delivery_format=multi_format, **history_base,
                 )
                 if self._auto_delivery_log_enabled():
                     self._send_auto_delivery_log(
                         "⚠️ Остаток мультивыдачи пуст",
-                        deal_lines + f"<b>🧩 Ключевая фраза:</b> {escape(str(matched_phrase or '—'))}",
+                        deal_lines
+                        + f"<b>🧩 Ключевая фраза:</b> {escape(str(matched_phrase or '—'))}\n"
+                        + "<i>Сделка не подтверждена автоматически — нажмите «📦 Выдать вручную» ниже.</i>",
+                        kb=log_delivery_failed_kb(
+                            record_id=(rec or {}).get("id"),
+                            deal_id=event.deal.id,
+                            username=buyer_username,
+                            chat_id=event.chat.id,
+                            can_retry=False,
+                        ),
                     )
-                return
-
-            issued_item = items.pop(0)
-            matched_delivery["issued_total"] = int(matched_delivery.get("issued_total", 0)) + 1
-            matched_delivery["issued_current_batch"] = int(matched_delivery.get("issued_current_batch", 0)) + 1
-            remaining = len(items)
-
-            self.auto_deliveries = auto_deliveries
-            sett.set("auto_deliveries", auto_deliveries)
+                return "out_of_stock"
 
             delivery_text = render_multi_delivery(
-                matched_delivery.get("format", ""), issued_item, **template_values
+                multi_format, issued_item, **template_values
             )
             sent = self.send_message(event.chat.id, delivery_text, images=self._auto_delivery_images(matched_delivery))
             status = DELIVERY_STATUS_SENT if sent is not None else DELIVERY_STATUS_FAILED
-            add_delivery_record(
+            rec = add_delivery_record(
                 status=status, kind=AUTO_DELIVERY_KIND_MULTI, good=issued_item,
-                message=delivery_text, remaining=remaining, **history_base,
+                message=delivery_text, remaining=remaining,
+                images=multi_image_refs, delivery_format=multi_format, **history_base,
             )
 
             if sent is None:
@@ -2409,7 +2893,19 @@ class PlayerokBot:
 
             if self._auto_delivery_log_enabled():
                 title = "🚀📦 Выдан товар из мультивыдачи" if sent is not None else "❌ Не удалось отправить товар мультивыдачи"
-                extra = "" if sent is not None else "\n<i>Строка сохранена в истории выдач — отправьте её покупателю вручную.</i>"
+                extra = (
+                    ""
+                    if sent is not None
+                    else "\n<i>Отправка не подтверждена — сделка не завершена автоматически. "
+                         "Нажмите «🔁 Повторить выдачу» (с проверкой дублей) или «📦 Выдать вручную» ниже.</i>"
+                )
+                alert_kb = None if sent is not None else log_delivery_failed_kb(
+                    record_id=(rec or {}).get("id"),
+                    deal_id=event.deal.id,
+                    username=buyer_username,
+                    chat_id=event.chat.id,
+                    can_retry=True,
+                )
                 self._send_auto_delivery_log(
                     title,
                     deal_lines
@@ -2418,6 +2914,7 @@ class PlayerokBot:
                     + f"<b>Выданная строка:</b> <tg-spoiler>{escape(issued_item)}</tg-spoiler>\n"
                     + f"<b>Осталось:</b> {escape(str(remaining))}"
                     + extra,
+                    kb=alert_kb,
                 )
                 if remaining == 0:
                     self._send_auto_delivery_log(
@@ -2426,19 +2923,21 @@ class PlayerokBot:
                         + f"<b>🧩 Ключевая фраза:</b> {escape(str(matched_phrase or '—'))}\n"
                         + "<b>Остаток:</b> 0",
                     )
-            return
+            return "sent" if sent is not None else "failed"
 
         static_message = render_static_delivery(matched_delivery.get("message", []), **template_values)
+        static_image_refs = list(matched_delivery.get("images") or [])
         static_images = self._auto_delivery_images(matched_delivery)
         if not static_message and not static_images:
             self.logger.warning(f'Сообщение авто-выдачи пустое — сделка {event.deal.id} осталась без выдачи')
-            return
+            return "failed"
 
         sent = self.send_message(event.chat.id, static_message, images=static_images)
         status = DELIVERY_STATUS_SENT if sent is not None else DELIVERY_STATUS_FAILED
-        add_delivery_record(
+        rec = add_delivery_record(
             status=status, kind=AUTO_DELIVERY_KIND_STATIC,
-            message=static_message or f"🖼 Только картинки ({len(static_images)} шт.)", **history_base,
+            message=static_message or f"🖼 Только картинки ({len(static_images)} шт.)",
+            images=static_image_refs, **history_base,
         )
         if sent is None:
             self.logger.error(f'Не удалось отправить сообщение авто-выдачи для {event.deal.id}')
@@ -2447,12 +2946,144 @@ class PlayerokBot:
 
         if self._auto_delivery_log_enabled():
             title = "🚀📦 Выдан товар из автовыдачи" if sent is not None else "❌ Не удалось отправить авто-выдачу"
+            extra = (
+                ""
+                if sent is not None
+                else "\n<i>Отправка не подтверждена — сделка не завершена автоматически. "
+                     "Нажмите «🔁 Повторить выдачу» или «📦 Выдать вручную» ниже.</i>"
+            )
+            alert_kb = None if sent is not None else log_delivery_failed_kb(
+                record_id=(rec or {}).get("id"),
+                deal_id=event.deal.id,
+                username=buyer_username,
+                chat_id=event.chat.id,
+                can_retry=True,
+            )
             self._send_auto_delivery_log(
                 title,
                 deal_lines
                 + f"<b>💰 Сумма:</b> {escape(str(event.deal.item.price or '?'))}₽\n"
-                + f"<b>🧩 Ключевая фраза:</b> {escape(str(matched_phrase or '—'))}",
+                + f"<b>🧩 Ключевая фраза:</b> {escape(str(matched_phrase or '—'))}"
+                + extra,
+                kb=alert_kb,
             )
+        return "sent" if sent is not None else "failed"
+
+    def retry_delivery_record(self, record_id: int) -> dict[str, Any]:
+        """
+        Довыдача в 1 клик по записи из истории авто-выдач.
+        Перед повторной отправкой сверяет историю чата, чтобы не отправить дубль.
+        """
+        record = get_delivery_record(record_id)
+        if not record:
+            return {"ok": False, "error": f"Запись выдачи #{record_id} не найдена в истории."}
+        if record.get("status") == DELIVERY_STATUS_SENT:
+            return {"ok": True, "already_sent": True, "already_in_chat": False, "record": record}
+        if not self.is_connected or self.account is None:
+            return {"ok": False, "error": "Нет подключения к аккаунту Playerok."}
+
+        chat_id = str(record.get("chat_id") or "").strip()
+        if not chat_id:
+            return {"ok": False, "error": "В записи отсутствует chat_id покупателя."}
+
+        raw_msg = str(record.get("message") or "")
+        image_refs = list(record.get("images") or [])
+        image_paths = existing_image_paths(image_refs) if image_refs else []
+        send_text: str | None = raw_msg.strip() or None
+        if send_text and send_text.startswith("🖼 Только картинки") and image_paths:
+            send_text = None
+        if not send_text and not image_paths:
+            return {"ok": False, "error": "В записи нет текста или картинок для повторной отправки."}
+
+        # Проверяем историю чата с запасом SENT_LOOKBACK, чтобы не задублировать уже дошедшее сообщение
+        if send_text:
+            since_ts = time.time() - 3600
+            raw_time = record.get("time")
+            if raw_time:
+                try:
+                    since_ts = datetime.fromisoformat(str(raw_time)).timestamp() - SENT_LOOKBACK
+                except Exception:
+                    pass
+            existing = self._find_sent_message(chat_id, send_text, since_ts=since_ts)
+            if existing is not None:
+                updated = update_delivery_record(
+                    record_id,
+                    status=DELIVERY_STATUS_SENT,
+                    retried_at=datetime.now().isoformat(timespec="seconds"),
+                    retried_manual=False,
+                    already_in_chat=True,
+                ) or dict(record, status=DELIVERY_STATUS_SENT)
+                self.logger.info(
+                    f"🔁 Довыдача #{record_id} (сделка {record.get('deal_id')}): сообщение уже есть в чате — дубль пропущен"
+                )
+                return {"ok": True, "already_sent": False, "already_in_chat": True, "record": updated}
+
+        sent = self.send_message(chat_id, send_text, images=image_paths or None)
+        if sent is None:
+            return {"ok": False, "error": "Playerok не принял сообщение — проверьте соединение и попробуйте ещё раз."}
+
+        updated = update_delivery_record(
+            record_id,
+            status=DELIVERY_STATUS_SENT,
+            retried_at=datetime.now().isoformat(timespec="seconds"),
+            retried_manual=False,
+            already_in_chat=False,
+        ) or dict(record, status=DELIVERY_STATUS_SENT)
+        self.logger.info(f"🔁 Довыдача #{record_id} (сделка {record.get('deal_id')}) успешно отправлена покупателю")
+        return {"ok": True, "already_sent": False, "already_in_chat": False, "record": updated}
+
+    def manual_deliver_for_record(self, record_id: int, raw_input: str) -> dict[str, Any]:
+        """
+        Ручная довыдача из Telegram по записи истории (при сбое или пустом складе мультивыдачи).
+        Если у мультивыдачи сохранён шаблон `delivery_format`, подставляет строку в него.
+        """
+        record = get_delivery_record(record_id)
+        if not record:
+            return {"ok": False, "error": f"Запись выдачи #{record_id} не найдена в истории."}
+        if not self.is_connected or self.account is None:
+            return {"ok": False, "error": "Нет подключения к аккаунту Playerok."}
+
+        chat_id = str(record.get("chat_id") or "").strip()
+        if not chat_id:
+            return {"ok": False, "error": "В записи отсутствует chat_id покупателя."}
+
+        cleaned = str(raw_input or "").strip()
+        if not cleaned:
+            return {"ok": False, "error": "Пустой текст выдачи."}
+
+        is_multi = record.get("kind") == AUTO_DELIVERY_KIND_MULTI
+        delivery_format = str(record.get("delivery_format") or "").strip()
+        if is_multi and delivery_format:
+            rendered_text = render_multi_delivery(
+                delivery_format,
+                cleaned,
+                username=record.get("buyer"),
+                chat_id=chat_id,
+                deal_id=record.get("deal_id"),
+                deal_item_name=record.get("item_name"),
+                deal_item_price=record.get("item_price"),
+            )
+        else:
+            rendered_text = cleaned
+
+        image_refs = list(record.get("images") or [])
+        image_paths = existing_image_paths(image_refs) if image_refs else []
+        sent = self.send_message(chat_id, rendered_text, images=image_paths or None)
+        if sent is None:
+            return {"ok": False, "error": "Playerok не принял сообщение — проверьте соединение и попробуйте ещё раз."}
+
+        updates: dict[str, Any] = {
+            "status": DELIVERY_STATUS_SENT,
+            "message": rendered_text,
+            "retried_at": datetime.now().isoformat(timespec="seconds"),
+            "retried_manual": True,
+            "already_in_chat": False,
+        }
+        if is_multi:
+            updates["good"] = cleaned
+        updated = update_delivery_record(record_id, **updates) or dict(record, **updates)
+        self.logger.info(f"📦 Ручная довыдача #{record_id} (сделка {record.get('deal_id')}) отправлена покупателю")
+        return {"ok": True, "record": updated, "sent_text": rendered_text}
 
     async def _on_new_deal(self, event: NewDealEvent):
         if not self.is_connected or self.account is None:
@@ -2472,26 +3103,23 @@ class PlayerokBot:
 
                 if not tg_bot:
                     self.logger.error("Не удалось получить экземпляр Telegram бота для отправки уведомления")
-                    return
-
-                if not tg_loop:
+                elif not tg_loop:
                     self.logger.error("Не удалось получить event loop Telegram бота для отправки уведомления")
-                    return
-
-                self.logger.info(f"Отправка уведомления о новой сделке {event.deal.id} в Telegram")
-                asyncio.run_coroutine_threadsafe(
-                    tg_bot.log_event(
-                        text=log_text(
-                            title="📋 Новая сделка",
-                            text=f"{self._format_deal_line(event.deal.id)}\n"
-                                 f"{self._format_buyer_line(getattr(event.deal.user, 'username', None))}\n"
-                                 f"<b>📦 Товар:</b> {escape(str(event.deal.item.name or '—'))}\n"
-                                 f"<b>💰 Сумма:</b> {escape(str(event.deal.item.price or '?'))}₽"
+                else:
+                    self.logger.info(f"Отправка уведомления о новой сделке {event.deal.id} в Telegram")
+                    asyncio.run_coroutine_threadsafe(
+                        tg_bot.log_event(
+                            text=log_text(
+                                title="📋 Новая сделка",
+                                text=f"{self._format_deal_line(event.deal.id)}\n"
+                                     f"{self._format_buyer_line(getattr(event.deal.user, 'username', None))}\n"
+                                     f"<b>📦 Товар:</b> {escape(str(event.deal.item.name or '—'))}\n"
+                                     f"<b>💰 Сумма:</b> {escape(str(event.deal.item.price or '?'))}₽"
+                            ),
+                            kb=log_new_deal_kb(event.deal.user.username, event.deal.id, event.chat.id)
                         ),
-                        kb=log_new_deal_kb(event.deal.user.username, event.deal.id, event.chat.id)
-                    ),
-                    tg_loop
-                )
+                        tg_loop
+                    )
             except Exception as e:
                 self.logger.error(f"Ошибка при попытке отправить уведомление о новой сделке: {e}")
 
@@ -2509,18 +3137,26 @@ class PlayerokBot:
             if greeting_sent:  # Отправляем только если сообщение включено
                 self.logger.info(f'Отправил приветственное сообщение для {event.deal.user.username}')
 
+        delivery_status = "not_matched"
         if self.config["playerok"]["auto_deliveries"]["enabled"]:
             try:
-                self._run_auto_delivery(event)
+                delivery_status = self._run_auto_delivery(event) or "not_matched"
             except Exception as e:
-                self.logger.error(f"Ошибка авто-выдачи для сделки {event.deal.id}: {e}", exc_info=True)
+                delivery_status = "failed"
+                self.logger.error(f"Ошибка авто-выдачи для сделки {event.deal.id}: {safe_error(e)}", exc_info=True)
         if self._should_auto_complete_deal(event.deal):
-            deal_id = str(getattr(event.deal, "id", "unknown"))
-            self._start_daemon_thread(
-                self._auto_complete_deal_worker,
-                args=(event.deal,),
-                name=f"auto-complete-deal-{deal_id}",
-            )
+            if delivery_status in ("sent", "not_matched"):
+                deal_id = str(getattr(event.deal, "id", "unknown"))
+                self._start_daemon_thread(
+                    self._auto_complete_deal_worker,
+                    args=(event.deal,),
+                    name=f"auto-complete-deal-{deal_id}",
+                )
+            else:
+                self.logger.warning(
+                    f"{Fore.YELLOW}Автоподтверждение сделки {event.deal.id} пропущено: "
+                    f"авто-выдача завершилась со статусом «{delivery_status}»"
+                )
 
     async def _on_item_paid(self, event: ItemPaidEvent):
         if not self.is_connected or self.account is None:
@@ -2531,12 +3167,7 @@ class PlayerokBot:
             return
 
         if self._is_item_in_restore_scope(event.deal.item.name):
-            deal_id = str(getattr(event.deal, "id", "unknown"))
-            self._start_daemon_thread(
-                self.restore_last_sold_item,
-                args=(event.deal.item,),
-                name=f"auto-restore-item-{deal_id}",
-            )
+            self._enqueue_after_sale_restore(event.deal.item)
 
     async def _on_item_sent(self, event: ItemSentEvent):
         if not self.is_connected or self.account is None:
@@ -2740,9 +3371,14 @@ class PlayerokBot:
         if playerok_api_ready and (not self.is_connected or self.account is None or self.playerok_account is None):
             started_in_recovery_mode = True
             self.logger.warning(f"{Fore.YELLOW}⚠️ Playerok недоступен на старте.")
+            api_key_configured = bool(str((self.config or {}).get("playerok", {}).get("api", {}).get("api_key") or "").strip())
             self._notify_startup_status(
                 active=False,
-                details="🍪 Проверь cookies и User-Agent — переподключусь автоматически.",
+                details=(
+                    "🔑 Проверь API-ключ Playerok — переподключусь автоматически."
+                    if api_key_configured
+                    else "🔑 Проверь API-ключ (или cookies и User-Agent) — переподключусь автоматически."
+                ),
             )
 
             try:
@@ -2770,13 +3406,14 @@ class PlayerokBot:
         elif not playerok_api_ready:
             self._notify_startup_status(
                 active=False,
-                details="🍪 Отправь cookies и User-Agent в Telegram — и я оживлю аккаунт!",
+                details="🔑 Отправь API-ключ Playerok (или cookies + User-Agent) в Telegram — и я оживлю аккаунт!",
             )
-            self.logger.info(f"{Fore.YELLOW}⏳ Playerok ещё не активирован: ожидаю cookies и User-Agent.")
+            self.logger.info(f"{Fore.YELLOW}⏳ Playerok ещё не активирован: ожидаю API-ключ (или cookies и User-Agent).")
         else:
+            auth_badge = " <i>(API-ключ)</i>" if getattr(self.account, "api_key", None) else ""
             self._notify_startup_status(
                 active=True,
-                details=f"👤 <a href='https://playerok.com/profile/{quote(str(self.account.username), safe='')}'>{escape(str(self.account.username))}</a> — погнали работать! 🚀",
+                details=f"👤 <a href='https://playerok.com/profile/{quote(str(self.account.username), safe='')}'>{escape(str(self.account.username))}</a>{auth_badge} — погнали работать! 🚀",
             )
             self.logger.info(f"{SUCCESS_COLOR}✅ Аккаунт Playerok активен: {self.account.username}")
 

@@ -1,12 +1,12 @@
 """
 Графики статистики продаж (Pillow).
 
-На картинке 1–2 величины из четырёх: продажи (шт), выручка, траты на поднятия
-и «чистыми» (выручка минус поднятия), все в ₽ кроме продаж. Две величины в
-рублях рисуются в одной панели на общей шкале, величины в разных единицах —
-в двух панелях с общей осью времени (у каждой своя шкала). Где данных нет
-(None) — заштрихованная область «нет данных». Тёмно-синий фон с огоньками,
-шапка «Seal Playerok Bot» и, по желанию, ник аккаунта.
+На картинке от 1 до 4 величин: продажи (шт), выручка (после комиссии Playerok),
+траты на поднятия и «чистыми» (выручка минус возвраты, Премиум и поднятия). Рублёвые величины
+рисуются вместе в одной панели на общей шкале, «Продажи, шт» — в отдельной верхней
+панели с общей осью времени (всего не более двух панелей). Где данных нет (None) —
+заштрихованная область «нет данных». Тёмно-синий фон с огоньками, шапка
+«Seal Playerok Bot» и, по желанию, ник аккаунта.
 
 Pillow импортируется только при рисовании: без него бот работает, а кнопка
 графика сообщает, что библиотеки нет.
@@ -35,12 +35,12 @@ GRID = (34, 50, 86)
 BASELINE = (72, 92, 132)
 INK = (239, 239, 239)
 INK_SECONDARY = (156, 163, 175)
-SERIES_COUNT = (51, 140, 237)   # #338ced
-SERIES_SUM = (231, 102, 36)     # #e76624
+SERIES_COUNT = (51, 140, 237)    # #338ced
+SERIES_SUM = (231, 102, 36)      # #e76624
 SERIES_RAISES = (152, 135, 239)  # #9887ef
-SERIES_NET = (0, 168, 136)      # #00a888
-# Цвет закреплён за величиной. Три рублёвые величины проверены попарно
-# (в т.ч. для дальтоников) на фоне панели — их можно ставить в одну панель.
+SERIES_NET = (0, 168, 136)       # #00a888
+# Цвет закреплён за величиной. Рублёвые величины хорошо различимы
+# на фоне панели — их можно ставить вместе в одну панель.
 METRIC_STYLES = {
     "count": {"name": "Продажи", "unit": "шт", "color": SERIES_COUNT, "integer": True},
     "sum": {"name": "Выручка", "unit": "₽", "color": SERIES_SUM, "integer": False},
@@ -51,7 +51,7 @@ EMPTY_TEXTS = {
     "count": "Нет продаж за этот период",
     "sum": "Нет продаж за этот период",
     "raises": "Бот не тратил на поднятия в этот период",
-    "net": "Ни продаж, ни трат на поднятия",
+    "net": "Ни продаж, ни трат за этот период",
 }
 
 FONT_REGULAR = os.path.join(paths.FONTS_DIR, "DejaVuSans.ttf")
@@ -63,8 +63,8 @@ BOT_TITLE = "Seal Playerok Bot"
 
 # Выбор в меню графика: какие величины рисовать и показывать ли ник аккаунта
 PREFS_FILE = paths.CHART_PREFS_FILE
-DEFAULT_PREFS = {"metrics": ["count", "sum"], "show_account": True}
-MAX_METRICS = 2
+DEFAULT_PREFS = {"metrics": ["count", "sum", "net"], "show_account": True}
+MAX_METRICS = 4
 
 
 def load_prefs() -> dict:
@@ -103,7 +103,7 @@ def toggle_metric(prefs: dict, key: str) -> str | None:
         metrics.remove(key)
     else:
         if len(metrics) >= MAX_METRICS:
-            return "Можно выбрать не больше двух величин — сначала снимите одну"
+            return f"Можно выбрать не больше {MAX_METRICS} величин — сначала снимите одну"
         metrics.append(key)
     # порядок как в меню, чтобы цвета и панели не зависели от порядка нажатий
     prefs["metrics"] = [m for m in METRIC_STYLES if m in metrics]
@@ -409,16 +409,24 @@ def _panel(c: _Canvas, box, metrics: list[dict], labels: list[str], show_x_label
     fmt = format_int if integer else format_money
 
     # Шапка панели: цветная метка + название + итог периода по каждой величине
+    if len(metrics) >= 4:
+        name_size, total_size, item_gap, name_gap = 14, 13, 14, 6
+    elif len(metrics) >= 3:
+        name_size, total_size, item_gap, name_gap = 16, 15, 20, 8
+    else:
+        name_size, total_size, item_gap, name_gap = 19, 17, 34, 12
     hx = x0 + 24
     for m, st in zip(metrics, styles):
         known = [v for v in m["values"] if v is not None]
         total = f"{fmt(sum(known))} {st['unit']}" if known else "нет данных"
         c.draw.ellipse((c.s(hx), c.s(y0 + 25), c.s(hx + 12), c.s(y0 + 37)), fill=st["color"] + (255,))
         name = f"{st['name']}, {st['unit']}" if len(metrics) == 1 else st["name"]
-        c.text((hx + 22, y0 + 20), name, 19, fill=INK, bold=True)
-        hx += 22 + c.text_width(name, 19, bold=True) + 12
-        c.text((hx, y0 + 22), total, 17, fill=INK_SECONDARY)
-        hx += c.text_width(total, 17) + 34
+        y_name = y0 + (23 if len(metrics) >= 4 else (22 if len(metrics) >= 3 else 20))
+        y_tot = y0 + (24 if len(metrics) >= 4 else (23 if len(metrics) >= 3 else 22))
+        c.text((hx + 18, y_name), name, name_size, fill=INK, bold=True)
+        hx += 18 + c.text_width(name, name_size, bold=True) + name_gap
+        c.text((hx, y_tot), total, total_size, fill=INK_SECONDARY)
+        hx += c.text_width(total, total_size) + item_gap
     if len(metrics) > 1:
         c.text((x1 - 24, y0 + 22), unit, 17, fill=INK_SECONDARY, anchor="ra")
 
@@ -474,7 +482,7 @@ def _panel(c: _Canvas, box, metrics: list[dict], labels: list[str], show_x_label
                    17, fill=INK, anchor="mm")
             return
 
-    # Две линии, а данных нет только у одной — полоса с подписью сверху участка
+    # Несколько линий, а данных нет только у одной — полоса с подписью сверху участка
     if len(metrics) > 1:
         panel_gaps = _gaps([m["values"] for m in metrics])
         for m, st in zip(metrics, styles):
@@ -508,8 +516,8 @@ def _panel(c: _Canvas, box, metrics: list[dict], labels: list[str], show_x_label
         for start, end in _segments(values):
             points = [(c.s(xpos(i)), c.s(ypos(values[i]))) for i in range(start, end + 1)]
             if len(points) > 1:
-                # Заливка до нуля: от полупрозрачного цвета к прозрачному (у второй линии — слабее)
-                strength = 60 if index == 0 else 30
+                # Заливка до нуля: от полупрозрачного цвета к прозрачному (у последующих линий — мягче)
+                strength = 60 if index == 0 else (30 if index == 1 else 18)
                 alpha = c.Image.new("L", (1, height))
                 for y in range(height):
                     alpha.putpixel((0, y), int(strength * (1 - y / max(1, height - 1))))
@@ -525,7 +533,7 @@ def _panel(c: _Canvas, box, metrics: list[dict], labels: list[str], show_x_label
                 c.draw = c.ImageDraw.Draw(c.img, "RGBA")
                 c.draw.line(points, fill=color + (255,), width=c.s(3), joint="curve")
 
-    # Точки и подпись пика (у двух линий — пик только первой, вторая подписана в шапке)
+    # Точки и подпись пика (у нескольких линий — пик только первой, остальные подписаны в шапке)
     radius, ring = 4.5, 2
     for index, (m, st) in enumerate(zip(metrics, styles)):
         values = m["values"]
@@ -565,21 +573,26 @@ def _panel(c: _Canvas, box, metrics: list[dict], labels: list[str], show_x_label
 
 
 def _layout(metrics: list[dict]) -> list[list[dict]]:
-    """Две рублёвые величины — одна панель, разные единицы — две панели."""
-    if len(metrics) == 2 and METRIC_STYLES[metrics[0]["key"]]["unit"] == METRIC_STYLES[metrics[1]["key"]]["unit"]:
-        return [metrics]
-    return [[m] for m in metrics]
+    """Группирует величины по единицам: «Продажи, шт» в верхней панели, все рублёвые (₽) — в нижней (макс. 2 панели)."""
+    count_group = [m for m in metrics if METRIC_STYLES[m["key"]]["unit"] == "шт"]
+    rub_group = [m for m in metrics if METRIC_STYLES[m["key"]]["unit"] != "шт"]
+    panels: list[list[dict]] = []
+    if count_group:
+        panels.append(count_group)
+    if rub_group:
+        panels.append(rub_group)
+    return panels
 
 
 def render_chart(title: str, period_text: str, labels: list[str], metrics: list[dict],
                  top_line: str | None = None, account_name: str | None = None,
                  generated_at: datetime | None = None, no_data_text: str = "нет данных") -> bytes:
     """
-    PNG-график. metrics — 1–2 величины: [{"key": "count|sum|raises|net", "values": [...]}],
+    PNG-график. metrics — от 1 до 4 величин: [{"key": "count|sum|raises|net", "values": [...]}],
     в values None означает «нет данных». top_line — строка под итогами (например, топ товар).
     """
-    if not 1 <= len(metrics) <= 2:
-        raise ValueError("Нужно 1–2 величины")
+    if not 1 <= len(metrics) <= MAX_METRICS:
+        raise ValueError(f"Нужно от 1 до {MAX_METRICS} величин")
     for m in metrics:
         if m["key"] not in METRIC_STYLES:
             raise ValueError(f"Неизвестная величина: {m['key']}")
@@ -609,7 +622,8 @@ def render_chart(title: str, period_text: str, labels: list[str], metrics: list[
         known = [v for v in m["values"] if v is not None]
         f = format_int if st["integer"] else format_money
         parts.append(f"{st['name']}: {f(sum(known))} {st['unit']}" if known else f"{st['name']}: нет данных")
-    c.text((margin, 158), " · ".join(parts), 18, fill=INK_SECONDARY)
+    totals_line = c.fit(" · ".join(parts), 18, WIDTH - 2 * margin)
+    c.text((margin, 158), totals_line, 18, fill=INK_SECONDARY)
     top = 200
     if top_line:
         c.text((margin, 186), c.fit(clean_text(top_line), 17, WIDTH - 2 * margin), 17, fill=INK_SECONDARY)

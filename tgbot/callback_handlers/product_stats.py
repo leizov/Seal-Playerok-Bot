@@ -96,6 +96,21 @@ async def callback_product_stats(callback: CallbackQuery, callback_data: calls.P
         await show_products(state, callback.message, page)
         return
 
+    if action == "reimport":
+        plbot = get_playerok_bot()
+        if plbot is None or not getattr(plbot, "is_connected", False) or getattr(plbot, "account", None) is None:
+            await callback.answer("❌ Нет подключения к Playerok — пересчёт недоступен", show_alert=True)
+            return
+        if ps.history_import_running():
+            await callback.answer("⏳ Загрузка истории уже идёт", show_alert=True)
+            return
+        if ps.reset_history_for_reimport() and plbot.start_product_history_import():
+            await callback.answer("🔄 Запустил пересчёт истории продаж с учётом комиссии Playerok!", show_alert=True)
+        else:
+            await callback.answer("❌ Не удалось запустить пересчёт истории", show_alert=True)
+        await show_products(state, callback.message, 0)
+        return
+
     if action == "open":
         summary = ps.product_summary(callback_data.pid)
         if summary is None:

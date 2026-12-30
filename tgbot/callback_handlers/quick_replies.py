@@ -1,18 +1,21 @@
+import asyncio
+
 from aiogram import Router, F
 from aiogram.types import CallbackQuery, Message, InlineKeyboardMarkup
 from aiogram.fsm.context import FSMContext
 
+from core.text import esc, safe_error
 from settings import Settings as sett
 from plbot.placeholders import format_template, placeholders_help
 from .. import callback_datas as calls
 from ..templates.quick_replies import (
-    settings_quick_replies_text, settings_quick_replies_kb, 
+    settings_quick_replies_text, settings_quick_replies_kb,
     quick_reply_select_kb, quick_reply_delete_kb,
     quick_reply_edit_kb, find_quick_reply_name
 )
 from ..templates.main import do_action_text, back_kb
 from ..states.quick_replies import QuickReplyStates
-from ..helpful import get_playerok_bot
+from ..helpful import action_guard, get_playerok_bot
 
 router = Router()
 
@@ -90,7 +93,7 @@ async def callback_confirm_edit_quick_reply(callback: CallbackQuery, callback_da
     current_text = quick_replies.get(reply_name, "")
     
     await callback.message.edit_text(
-        do_action_text(f"✏️ <b>Редактирование заготовки '{reply_name}'</b>\n\n<b>Текущий текст:</b>\n{current_text}\n\n{placeholders_help('chat')}\n\n📝 <b>Введите новый текст:</b>"),
+        do_action_text(f"✏️ <b>Редактирование заготовки '{esc(reply_name)}'</b>\n\n<b>Текущий текст:</b>\n{esc(current_text)}\n\n{placeholders_help('chat')}\n\n📝 <b>Введите новый текст:</b>"),
         reply_markup=back_kb(calls.SettingsNavigation(to="quick_replies").pack()),
         parse_mode="HTML"
     )
@@ -119,11 +122,13 @@ async def callback_delete_quick_reply_select(callback: CallbackQuery, state: FSM
 @router.callback_query(calls.QuickReplyAction.filter(F.action == "confirm_delete"))
 async def callback_confirm_delete_quick_reply(callback: CallbackQuery, callback_data: calls.QuickReplyAction, state: FSMContext):
     """Удаляет выбранную заготовку"""
-    quick_replies = sett.get("quick_replies")
     reply_name = find_quick_reply_name(callback_data.reply_name)
     if reply_name is not None:
-        del quick_replies[reply_name]
-        sett.set("quick_replies", quick_replies)
+        def _del(replies):
+            replies = replies if isinstance(replies, dict) else {}
+            replies.pop(reply_name, None)
+            return replies
+        sett.edit("quick_replies", _del)
         await callback.answer(f"✅ Заготовка '{reply_name}' удалена!", show_alert=True)
     else:
         await callback.answer("❌ Заготовка не найдена", show_alert=True)
@@ -160,7 +165,7 @@ async def callback_show_quick_replies(callback: CallbackQuery, callback_data: ca
     )
     
     await callback.message.edit_text(
-        do_action_text(f"📋 <b>Выберите заготовку для отправки пользователю {callback_data.name}:</b>"),
+        do_action_text(f"📋 <b>Выберите заготовку для отправки пользователю {esc(callback_data.name)}:</b>"),
         reply_markup=quick_reply_select_kb(callback_data.name),
         parse_mode="HTML"
     )
@@ -209,26 +214,36 @@ async def callback_send_quick_reply(callback: CallbackQuery, callback_data: call
     quick_replies = sett.get("quick_replies") or {}
     reply_name = find_quick_reply_name(callback_data.reply_name)
     reply_text = quick_replies.get(reply_name) if reply_name else None
-    
+
     if not reply_text:
         await callback.answer("❌ Заготовка не найдена", show_alert=True)
         return
-    
-    try:
-        playerok_bot = get_playerok_bot()
-        # Получаем чат по username и отправляем сообщение
-        chat = playerok_bot.account.get_chat_by_username(callback_data.username)
-        if not chat:
-            await callback.answer(f"❌ Чат с пользователем {callback_data.username} не найден", show_alert=True)
+
+    with action_guard(f"qr:{callback_data.username}:{reply_name}") as acquired:
+        if not acquired:
+            await callback.answer("⏳ Отправка уже выполняется...", show_alert=False)
             return
-        reply_text = format_template(reply_text, username=callback_data.username, chat_id=chat.id)
-        playerok_bot.send_message(chat.id, reply_text)
-        await callback.answer(f"✅ Отправлено пользователю {callback_data.username}", show_alert=True)
-        await callback.message.edit_text(
-            f"✅ Сообщение отправлено пользователю <b>{callback_data.username}</b>\n\n"
-            f"<b>Заготовка:</b> {reply_name}\n"
-            f"<b>Текст:</b>\n{reply_text}", 
-            parse_mode="HTML"
-        )
-    except Exception as e:
-        await callback.answer(f"❌ Ошибка отправки: {str(e)}", show_alert=True)
+        try:
+            playerok_bot = get_playerok_bot()
+            if not playerok_bot or not playerok_bot.account:
+                await callback.answer("❌ Нет подключения к Playerok", show_alert=True)
+                return
+            # Получаем чат по username и отправляем сообщение без блокировки Telegram event loop
+            chat = await asyncio.to_thread(playerok_bot.account.get_chat_by_username, callback_data.username)
+            if not chat:
+                await callback.answer(f"❌ Чат с пользователем {callback_data.username} не найден", show_alert=True)
+                return
+            rendered = format_template(reply_text, username=callback_data.username, chat_id=chat.id)
+            sent = await asyncio.to_thread(playerok_bot.send_message, chat.id, rendered)
+            if sent is None:
+                await callback.answer("❌ Не удалось отправить сообщение в чат", show_alert=True)
+                return
+            await callback.answer(f"✅ Отправлено пользователю {callback_data.username}", show_alert=True)
+            await callback.message.edit_text(
+                f"✅ Сообщение отправлено пользователю <b>{esc(callback_data.username)}</b>\n\n"
+                f"<b>Заготовка:</b> {esc(reply_name)}\n"
+                f"<b>Текст:</b>\n{esc(rendered)}",
+                parse_mode="HTML"
+            )
+        except Exception as e:
+            await callback.answer(f"❌ Ошибка отправки: {safe_error(e, limit=180)}", show_alert=True)

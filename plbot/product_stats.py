@@ -186,6 +186,7 @@ def _new_product(pid: int, key: str, name: str) -> dict[str, Any]:
         "sum": 0.0,
         "refund_count": 0,
         "refund_sum": 0.0,
+        "premium_sum": 0.0,
         "first_at": None,
         "last_at": None,
         "price_min": None,
@@ -194,6 +195,9 @@ def _new_product(pid: int, key: str, name: str) -> dict[str, Any]:
         "days": {},
         # понедельник "YYYY-MM-DD" -> [кол-во, сумма] для более старых недель
         "weeks": {},
+        # Расходы на Премиум (item.priorityPrice) по дням/неделям: "YYYY-MM-DD" -> [кол-во, сумма]
+        "premium_days": {},
+        "premium_weeks": {},
         "best_count": None,
         "best_sum": None,
         "hours": [0] * 24,
@@ -226,6 +230,7 @@ def _normalize_product(raw: Any, pid: str) -> dict[str, Any] | None:
     product["sum"] = _money(raw.get("sum"))
     product["refund_count"] = max(0, _int(raw.get("refund_count")))
     product["refund_sum"] = _money(raw.get("refund_sum"))
+    product["premium_sum"] = _money(raw.get("premium_sum"))
     for field in ("first_at", "last_at"):
         product[field] = raw.get(field) if _parse_ts(raw.get(field)) else None
     for field in ("price_min", "price_max"):
@@ -233,6 +238,8 @@ def _normalize_product(raw: Any, pid: str) -> dict[str, Any] | None:
 
     product["days"] = _clean_days(raw.get("days"))
     product["weeks"] = _clean_days(raw.get("weeks"))
+    product["premium_days"] = _clean_days(raw.get("premium_days"))
+    product["premium_weeks"] = _clean_days(raw.get("premium_weeks"))
 
     best_count = raw.get("best_count")
     if isinstance(best_count, dict) and best_count.get("date"):
@@ -347,15 +354,18 @@ def _prune_days(data: dict[str, Any]):
     detail_cutoff = (today - timedelta(days=DAY_DETAIL_DAYS)).isoformat()
     cutoff = (today - timedelta(days=DAY_RETENTION_DAYS)).isoformat()
     for holder in list(data["products"].values()) + list(data["raises"].values()):
-        days = holder.setdefault("days", {})
-        weeks = holder.setdefault("weeks", {})
-        for key in [k for k in days if k < detail_cutoff]:
-            count, total = days.pop(key)
-            week = weeks.setdefault(_monday(key), [0, 0.0])
-            week[0] += count
-            week[1] = round(week[1] + total, 2)
-        for key in [k for k in weeks if k < cutoff]:
-            weeks.pop(key, None)
+        for d_field, w_field in (("days", "weeks"), ("premium_days", "premium_weeks")):
+            if d_field == "premium_days" and d_field not in holder:
+                continue
+            days = holder.setdefault(d_field, {})
+            weeks = holder.setdefault(w_field, {})
+            for key in [k for k in days if k < detail_cutoff]:
+                count, total = days.pop(key)
+                week = weeks.setdefault(_monday(key), [0, 0.0])
+                week[0] += count
+                week[1] = round(week[1] + total, 2)
+            for key in [k for k in weeks if k < cutoff]:
+                weeks.pop(key, None)
 
 
 def _save():
@@ -461,11 +471,21 @@ def _get_or_create(data: dict[str, Any], key: str, name: str) -> dict[str, Any]:
     return product
 
 
-def _apply_sale(data: dict[str, Any], name: str, amount: float, buyer: str | None, when: datetime):
+def _apply_sale(
+    data: dict[str, Any],
+    name: str,
+    amount: float,
+    buyer: str | None,
+    when: datetime,
+    premium_cost: float = 0.0,
+):
     product = _get_or_create(data, normalize_name(name), name)
     ts = _ts(when)
+    prem = max(0.0, _money(premium_cost))
     product["count"] += 1
     product["sum"] = round(product["sum"] + amount, 2)
+    if prem > 0:
+        product["premium_sum"] = round(float(product.get("premium_sum", 0.0) or 0.0) + prem, 2)
     if product["first_at"] is None or ts < product["first_at"]:
         product["first_at"] = ts
     if product["last_at"] is None or ts > product["last_at"]:
@@ -481,6 +501,10 @@ def _apply_sale(data: dict[str, Any], name: str, amount: float, buyer: str | Non
     day = product["days"].setdefault(day_key, [0, 0.0])
     day[0] += 1
     day[1] = round(day[1] + amount, 2)
+    if prem > 0:
+        pday = product.setdefault("premium_days", {}).setdefault(day_key, [0, 0.0])
+        pday[0] += 1
+        pday[1] = round(pday[1] + prem, 2)
     best_count = product["best_count"]
     if best_count is None or day[0] > best_count["count"]:
         product["best_count"] = {"date": day_key, "count": day[0]}
@@ -530,7 +554,14 @@ def _apply_rating(data: dict[str, Any], name: str, rating: Any) -> bool:
     return True
 
 
-def record_sale(deal_id: Any, name: Any, amount: Any, buyer: Any = None, when: datetime | None = None) -> bool:
+def record_sale(
+    deal_id: Any,
+    name: Any,
+    amount: Any,
+    buyer: Any = None,
+    when: datetime | None = None,
+    premium_cost: Any = 0.0,
+) -> bool:
     """Новая продажа. False — название пустое или эта сделка уже учтена."""
     name = str(name or "").strip()
     if not name:
@@ -539,7 +570,10 @@ def record_sale(deal_id: Any, name: Any, amount: Any, buyer: Any = None, when: d
         data = _ensure_loaded()
         if not _mark_deal(data, deal_id, FLAG_SALE):
             return False
-        _apply_sale(data, name, _money(amount), str(buyer or "") or None, when or msk_now())
+        _apply_sale(
+            data, name, _money(amount), str(buyer or "") or None, when or msk_now(),
+            premium_cost=_money(premium_cost),
+        )
         _request_save()
         return True
 
@@ -674,9 +708,12 @@ def product_summary(pid: Any) -> dict[str, Any] | None:
         "rating_count": p["rating_count"],
         "raise_count": _int(raise_entry.get("count")),
         "raise_sum": _money(raise_entry.get("sum")),
+        "premium_sum": _money(p.get("premium_sum", 0.0)),
         "raises_since": raises_since(),
     }
-    summary["net"] = round(p["sum"] - summary["raise_sum"], 2)
+    summary["net"] = round(
+        p["sum"] - p["refund_sum"] - summary["premium_sum"] - summary["raise_sum"], 2
+    )
     last_at = summary["last_at"]
     summary["days_since_last"] = (msk_now().date() - last_at.date()).days if last_at else None
 
@@ -703,7 +740,8 @@ PRODUCT_PERIODS = ("7d", "30d", "all")
 
 def product_chart_series(pid: Any, period: str = "30d") -> dict[str, Any] | None:
     """
-    Точки графика товара: продажи, выручка, траты на поднятия, «чистыми».
+    Точки графика товара: продажи, выручка, траты на поднятия и «чистыми»
+    (выручка минус расходы на Премиум и поднятия).
     - 7d / 30d — последние 7 или 30 дней по дням;
     - all — с первой продажи: по дням, если это не больше CHART_MAX_DAILY_POINTS дней
       и нет свёрнутых недель, иначе по неделям.
@@ -718,6 +756,8 @@ def product_chart_series(pid: Any, period: str = "30d") -> dict[str, Any] | None
         data = _ensure_loaded()
         raise_entry = data["raises"].get(product["key"]) or {}
         sale_days, sale_weeks = dict(product["days"]), dict(product.get("weeks") or {})
+        prem_days = dict(product.get("premium_days") or {})
+        prem_weeks = dict(product.get("premium_weeks") or {})
         raise_days, raise_weeks = dict(raise_entry.get("days") or {}), dict(raise_entry.get("weeks") or {})
         name = product["name"]
         since = _parse_ts(data.get("raises_since"))
@@ -726,17 +766,18 @@ def product_chart_series(pid: Any, period: str = "30d") -> dict[str, Any] | None
 
     def values(key: str) -> dict:
         sale = sale_days.get(key) or [0, 0.0]
+        prem = prem_days.get(key) or [0, 0.0]
         raise_ = raise_days.get(key) or [0, 0.0]
-        return {"count": sale[0], "sum": sale[1], "raises": raise_[1]}
+        return {"count": sale[0], "sum": sale[1], "premium": prem[1], "raises": raise_[1]}
 
     if period == "all":
-        starts = [min(d) for d in (sale_days, raise_days, sale_weeks, raise_weeks) if d]
+        starts = [min(d) for d in (sale_days, raise_days, prem_days, sale_weeks, raise_weeks, prem_weeks) if d]
         try:
             first = date.fromisoformat(min(starts)) if starts else today
         except ValueError:
             first = today
         span = (today - first).days + 1
-        if not sale_weeks and not raise_weeks and span <= CHART_MAX_DAILY_POINTS:
+        if not sale_weeks and not raise_weeks and not prem_weeks and span <= CHART_MAX_DAILY_POINTS:
             keys = [(first + timedelta(days=i)).isoformat() for i in range(span)]
             series = series_by_days({k: values(k) for k in keys}, keys, raises_from=raises_from)
         else:
@@ -746,15 +787,20 @@ def product_chart_series(pid: Any, period: str = "30d") -> dict[str, Any] | None
                 key = week.isoformat()
                 count = (sale_weeks.get(key) or [0, 0.0])[0]
                 total = (sale_weeks.get(key) or [0, 0.0])[1]
+                premium = (prem_weeks.get(key) or [0, 0.0])[1]
                 raises = (raise_weeks.get(key) or [0, 0.0])[1]
                 for i in range(7):
                     v = values((week + timedelta(days=i)).isoformat())
                     count += v["count"]
                     total += v["sum"]
+                    premium += v["premium"]
                     raises += v["raises"]
                 known = raises_from is None or week + timedelta(days=6) >= raises_from
                 labels.append(week.strftime("%d.%m"))
-                points.append(_point({"count": count, "sum": total, "raises": raises}, raises_known=known))
+                points.append(_point(
+                    {"count": count, "sum": total, "premium": premium, "raises": raises},
+                    raises_known=known,
+                ))
                 week += timedelta(days=7)
             series = _pack(labels, points, "week", first.isoformat(), today.isoformat())
     else:
@@ -785,6 +831,24 @@ def history_import_running() -> bool:
         return _import_thread is not None and _import_thread.is_alive()
 
 
+def reset_history_for_reimport() -> bool:
+    """
+    Сбрасывает импортированную базу продаж товаров для пересчёта с учётом реальной комиссии Playerok и Премиума.
+    Траты на поднятия (`raises`, `raises_since`) сохраняются без изменений.
+    """
+    if history_import_running():
+        return False
+    with _lock:
+        data = _ensure_loaded()
+        data["products"] = {}
+        data["deals"] = {}
+        data["next_id"] = 1
+        data["history"] = _empty_history(HISTORY_PENDING)
+        _rebuild_index()
+        _save()
+        return True
+
+
 def _iso_to_msk(value: Any) -> datetime | None:
     if not value:
         return None
@@ -797,36 +861,53 @@ def _iso_to_msk(value: Any) -> datetime | None:
     return moment.astimezone(MSK_TZ).replace(tzinfo=None)
 
 
-def deal_to_sale(deal: Any, account_id: Any = None) -> dict[str, Any] | None:
+def deal_to_sale(
+    deal: Any,
+    account_id: Any = None,
+    tx_by_deal: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
     """
     Продажа из сделки Playerok. None — это покупка самого аккаунта.
-    Сумма — как в общей статистике: transaction.value, иначе цена товара.
+    Сумма — чистая выручка продавца после комиссии Playerok:
+    deal.transaction.value -> SELL-транзакция по dealId -> fee_multiplier -> оценка комиссии.
+    Также извлекает расход на Премиум-статус товара (`item.priorityPrice`).
     """
+    from .deal_revenue import extract_deal_premium_cost, resolve_deal_revenue
+
     user = getattr(deal, "user", None)
     buyer_id = getattr(user, "id", None)
     if account_id is not None and buyer_id is not None and str(buyer_id) == str(account_id):
         return None
     item = getattr(deal, "item", None)
-    amount = None
-    transaction = getattr(deal, "transaction", None)
-    if transaction is not None and getattr(transaction, "value", None) is not None:
-        amount = _money(transaction.value)
-    if amount is None:
-        amount = _money(getattr(item, "price", None))
+    deal_id = str(getattr(deal, "id", "") or "")
+    amount, _source = resolve_deal_revenue(deal, tx_by_deal=tx_by_deal)
+    premium_cost = extract_deal_premium_cost(deal)
+    created_raw = getattr(deal, "created_at", None)
+    if not created_raw and deal_id and tx_by_deal and deal_id in tx_by_deal:
+        tx_entry = tx_by_deal[deal_id]
+        if isinstance(tx_entry, dict):
+            created_raw = tx_entry.get("created_at")
     review = getattr(deal, "review", None)
     status = getattr(getattr(deal, "status", None), "name", None) or str(getattr(deal, "status", "") or "")
     return {
-        "id": str(getattr(deal, "id", "") or ""),
+        "id": deal_id,
         "name": str(getattr(item, "name", "") or "").strip(),
-        "amount": amount,
+        "amount": _money(amount),
+        "premium": _money(premium_cost),
         "buyer": str(getattr(user, "username", "") or "") or None,
-        "when": _iso_to_msk(getattr(deal, "created_at", None)) or msk_now(),
+        "when": _iso_to_msk(created_raw) or msk_now(),
         "refunded": status == "ROLLED_BACK",
         "rating": getattr(review, "rating", None) if review is not None else None,
     }
 
 
-def apply_history_page(deals: list[Any], end_cursor: Any, has_next: bool, account_id: Any = None) -> bool:
+def apply_history_page(
+    deals: list[Any],
+    end_cursor: Any,
+    has_next: bool,
+    account_id: Any = None,
+    tx_by_deal: dict[str, dict[str, Any]] | None = None,
+) -> bool:
     """
     Учитывает одну страницу сделок и запоминает, откуда продолжать.
     Возвращает True, когда загрузка закончена.
@@ -839,7 +920,7 @@ def apply_history_page(deals: list[Any], end_cursor: Any, has_next: bool, accoun
             if history["seen"] >= HISTORY_LIMIT:
                 done = True
                 break
-            sale = deal_to_sale(deal, account_id)
+            sale = deal_to_sale(deal, account_id, tx_by_deal=tx_by_deal)
             if sale is None:
                 continue
             history["seen"] += 1
@@ -851,7 +932,10 @@ def apply_history_page(deals: list[Any], end_cursor: Any, has_next: bool, accoun
             if not sale["name"]:
                 continue
             if _mark_deal(data, sale["id"], FLAG_SALE):
-                _apply_sale(data, sale["name"], sale["amount"], sale["buyer"], sale["when"])
+                _apply_sale(
+                    data, sale["name"], sale["amount"], sale["buyer"], sale["when"],
+                    premium_cost=sale.get("premium", 0.0),
+                )
                 history["added"] += 1
             if sale["refunded"] and _mark_deal(data, sale["id"], FLAG_REFUND):
                 _apply_refund(data, sale["name"], sale["amount"])
@@ -905,6 +989,54 @@ def _resolve_account(account: Any) -> Any:
     return account
 
 
+def _enrich_missing_deals(
+    current: Any,
+    deals: list[Any],
+    account_id: Any,
+    tx_by_deal: dict[str, dict[str, Any]],
+    stop_event: threading.Event | None,
+    sleep: Callable[[float], Any] | None,
+    log: logging.Logger,
+) -> list[Any]:
+    """
+    Для исходящих продаж, у которых отсутствует точная сумма после комиссии или ``item.priorityPrice``,
+    аккуратно добирает полную сделку через ``get_deal``, чтобы получить точный ``transaction.value``,
+    ``item.priorityPrice`` и ``created_at``.
+    """
+    if current is None or not hasattr(current, "get_deal"):
+        return deals
+
+    enriched: list[Any] = []
+    fetched = 0
+    for deal in deals:
+        user = getattr(deal, "user", None)
+        buyer_id = getattr(user, "id", None)
+        is_purchase = account_id is not None and buyer_id is not None and str(buyer_id) == str(account_id)
+        deal_id = str(getattr(deal, "id", "") or "").strip()
+        has_tx = getattr(getattr(deal, "transaction", None), "value", None) is not None
+        in_map = bool(deal_id and deal_id in tx_by_deal)
+        item_obj = getattr(deal, "item", None)
+        prio = getattr(item_obj, "priority", None)
+        prio_is_default = (getattr(prio, "name", str(prio) if prio is not None else "").upper() == "DEFAULT")
+        has_priority_price = (getattr(item_obj, "priority_price", None) is not None) or prio_is_default
+        needs_fetch = (not has_tx and not in_map) or not has_priority_price
+        if not is_purchase and deal_id and needs_fetch:
+            if stop_event is not None and stop_event.is_set():
+                enriched.append(deal)
+                continue
+            try:
+                full = current.get_deal(deal_id)
+                if full is not None:
+                    deal = full
+                    fetched += 1
+                    if fetched % 4 == 0:
+                        _wait(stop_event, 0.25, sleep)
+            except Exception as e:
+                log.debug("История продаж: не удалось добрать сделку %s для комиссии/Премиума: %s", deal_id, e)
+        enriched.append(deal)
+    return enriched
+
+
 def run_history_import(account: Any, stop_event: threading.Event | None = None,
                        sleep: Callable[[float], Any] | None = None,
                        log: logging.Logger | None = None) -> str:
@@ -915,6 +1047,8 @@ def run_history_import(account: Any, stop_event: threading.Event | None = None,
     продолжится с той же страницы при следующем запуске. Возвращает итоговый статус.
     account — аккаунт Playerok или функция, возвращающая текущий аккаунт.
     """
+    from .deal_revenue import fetch_sell_transactions_map
+
     log = log or logger
     with _lock:
         data = _ensure_loaded()
@@ -934,6 +1068,22 @@ def run_history_import(account: Any, stop_event: threading.Event | None = None,
     else:
         log.info(f"📥 Загружаю историю продаж для статистики по товарам: последние {HISTORY_LIMIT} продаж, "
                  f"по {HISTORY_PAGE_SIZE} сделки за запрос, пауза {HISTORY_PAUSE_SECONDS} с")
+
+    # Заранее подгружаем SELL-транзакции (24 за запрос) — в них лежат точные суммы после комиссии Playerok и даты
+    tx_by_deal: dict[str, dict[str, Any]] = {}
+    initial_account = _resolve_account(account)
+    if initial_account is not None:
+        tx_by_deal = fetch_sell_transactions_map(
+            initial_account,
+            max_deals=HISTORY_LIMIT + 50,
+            max_pages=20,
+            pause_seconds=0.8 if sleep is None else 0.0,
+            stop_event=stop_event,
+            sleep=sleep,
+            log=log,
+        )
+        if tx_by_deal:
+            log.info(f"📥 Для учёта комиссии Playerok загружено {len(tx_by_deal)} SELL-транзакций")
 
     attempts_total = len(HISTORY_RETRY_DELAYS) + 1
     while True:
@@ -972,10 +1122,11 @@ def run_history_import(account: Any, stop_event: threading.Event | None = None,
                     return HISTORY_RUNNING
 
         deals = list(getattr(page, "deals", None) or [])
+        deals = _enrich_missing_deals(current, deals, account_id, tx_by_deal, stop_event, sleep, log)
         page_info = getattr(page, "page_info", None)
         has_next = bool(getattr(page_info, "has_next_page", False))
         end_cursor = getattr(page_info, "end_cursor", None)
-        done = apply_history_page(deals, end_cursor, has_next, account_id)
+        done = apply_history_page(deals, end_cursor, has_next, account_id, tx_by_deal=tx_by_deal)
         state = history_state()
         log.info(f"📥 История продаж: страница {state['pages']} — сделок {len(deals)}, "
                  f"продаж просмотрено {state['seen']} из {HISTORY_LIMIT}, добавлено в базу {state['added']}")

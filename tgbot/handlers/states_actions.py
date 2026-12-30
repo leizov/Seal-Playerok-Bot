@@ -166,3 +166,83 @@ async def _send_to_playerok_chat(messages: list[types.Message], state: FSMContex
                     os.remove(path)
             except OSError:
                 pass
+
+
+@router.message(states.ActionsStates.waiting_for_manual_delivery)
+async def handler_waiting_for_manual_delivery(message: types.Message, state: FSMContext):
+    from core.text import esc, safe_error
+    from plbot.playerokbot import get_playerok_bot
+
+    raw_text = (message.text or message.caption or "").strip()
+    if not raw_text:
+        await throw_float_message(
+            state=state,
+            message=message,
+            text=templ.do_action_text("❌ Отправьте текстовое сообщение (строку товара или текст выдачи)."),
+            reply_markup=templ.destroy_kb(),
+            delete_user_message=False,
+        )
+        return
+
+    data = await state.get_data()
+    rec_id = int(data.get("manual_delivery_rec_id") or 0)
+    history_page = int(data.get("manual_delivery_page", -1))
+    await state.set_state(None)
+
+    plbot = get_playerok_bot()
+    if not plbot or not getattr(plbot, "is_connected", False) or getattr(plbot, "account", None) is None:
+        await throw_float_message(
+            state=state,
+            message=message,
+            text=templ.do_action_text("❌ Playerok аккаунт не подключён — не удалось отправить выдачу."),
+            reply_markup=templ.destroy_kb(),
+            delete_user_message=False,
+        )
+        return
+
+    try:
+        result = await asyncio.to_thread(plbot.manual_deliver_for_record, rec_id, raw_text)
+    except Exception as e:
+        await throw_float_message(
+            state=state,
+            message=message,
+            text=templ.do_action_text(f"❌ <b>Ошибка ручной выдачи:</b> <code>{esc(safe_error(e))}</code>"),
+            reply_markup=templ.destroy_kb(),
+            delete_user_message=False,
+        )
+        return
+
+    if not result.get("ok"):
+        err = esc(safe_error(result.get("error") or "Не удалось отправить товар"))
+        await throw_float_message(
+            state=state,
+            message=message,
+            text=templ.do_action_text(f"❌ <b>Не удалось выдать товар:</b>\n<blockquote>{err}</blockquote>"),
+            reply_markup=templ.destroy_kb(),
+            delete_user_message=False,
+        )
+        return
+
+    rec = result.get("record") or {}
+    sent_preview = str(result.get("sent_text") or raw_text)
+    if len(sent_preview) > CAPTION_TEXT_LIMIT:
+        sent_preview = sent_preview[:CAPTION_TEXT_LIMIT].rstrip() + "…"
+    confirm_hint = "\n\n👇 Нажмите ниже, чтобы подтвердить сделку:" if rec.get("deal_id") else ""
+    await throw_float_message(
+        state=state,
+        message=message,
+        text=templ.do_action_text(
+            f"✅ <b>Товар выдан вручную!</b>\n\n"
+            f"👤 <b>Покупатель:</b> {esc(rec.get('buyer') or '—')}\n"
+            f"📦 <b>Товар:</b> {esc(rec.get('item_name') or '—')}\n"
+            f"💬 <b>Отправлено:</b>\n<blockquote>{esc(sent_preview)}</blockquote>"
+            f"{confirm_hint}"
+        ),
+        reply_markup=templ.delivery_done_kb(
+            deal_id=rec.get("deal_id"),
+            username=rec.get("buyer"),
+            chat_id=rec.get("chat_id"),
+            back_history_page=history_page,
+        ),
+        delete_user_message=False,
+    )

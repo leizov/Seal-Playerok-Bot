@@ -7,6 +7,7 @@ from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 from settings import Settings as sett
 from core.proxy_utils import format_proxy_display
+from core.text import esc
 
 from .. import callback_datas as calls
 
@@ -31,13 +32,14 @@ def settings_proxy_list_text(page: int = 0, per_page: int = 5):
         text += "<i>💡 Рекомендуется HTTP/HTTPS прокси.\nSOCKS5 может работать менее стабильно.</i>"
     else:
         text += f"📊 Всего прокси: <b>{total}</b>\n"
-        text += f"🔹 Активный: <code>{format_proxy_display(current_proxy) if current_proxy else '❌ Не выбран'}</code>\n\n"
+        active_display = esc(format_proxy_display(current_proxy)) if current_proxy else "❌ Не выбран"
+        text += f"🔹 Активный: <code>{active_display}</code>\n\n"
         
         for proxy_id, proxy_str in proxy_items:
             is_active = "🟢" if proxy_str == current_proxy else "⚪"
-            display = format_proxy_display(proxy_str)
+            display = esc(format_proxy_display(proxy_str))
             # Помечаем SOCKS прокси
-            socks_mark = " ⚠️" if proxy_str.startswith(('socks5://', 'socks4://')) else ""
+            socks_mark = " ⚠️" if proxy_str.lower().startswith(('socks5://', 'socks5h://', 'socks4://')) else ""
             text += f"{is_active} <code>{display}</code>{socks_mark} (ID: {proxy_id})\n"
     
     return text
@@ -106,15 +108,15 @@ def settings_proxy_page_text(proxy_id: int):
         return "❌ <b>Прокси не найден</b>"
     
     is_active = "🟢 Активен" if proxy_str == current_proxy else "⚪ Не активен"
-    display = format_proxy_display(proxy_str)
-    is_socks = proxy_str.startswith(('socks5://', 'socks4://'))
+    display = esc(format_proxy_display(proxy_str))
+    is_socks = proxy_str.lower().startswith(('socks5://', 'socks5h://', 'socks4://'))
     
     text = textwrap.dedent(f"""
         📡 <b>Прокси #{proxy_id}</b>
         
         <b>Адрес:</b> <code>{display}</code>
         <b>Статус:</b> {is_active}
-        <b>Тип:</b> {'SOCKS5 ⚠️' if is_socks else 'HTTP/HTTPS ✓'}
+        <b>Тип:</b> {'SOCKS ⚠️' if is_socks else 'HTTP/HTTPS ✓'}
     """)
     
     if is_socks:

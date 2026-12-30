@@ -1402,13 +1402,18 @@ class Item:
                  attachments: list[FileObject], attributes: dict, category: GameCategory, comment: str | None, data_fields: list[GameCategoryDataField] | None,
                  fee_multiplier: float, game: GameProfile, seller_type: UserTypes, status: ItemStatuses, user: UserProfile,
                  is_automated: bool | None = None, is_attachments_forbidden: bool | None = None,
-                 post_moderation_checked_at: str | None = None):
+                 post_moderation_checked_at: str | None = None,
+                 priority: PriorityTypes | None = None, priority_price: int | None = None):
         self.is_automated: bool | None = is_automated
         """ Автоматическая ли выдача товара силами Playerok. """
         self.is_attachments_forbidden: bool | None = is_attachments_forbidden
         """ Скрыты ли картинки товара модерацией. """
         self.post_moderation_checked_at: str | None = post_moderation_checked_at
         """ Дата пост-модерационной проверки товара. """
+        self.priority: PriorityTypes | None = priority
+        """ Статус приоритета предмета (DEFAULT / PREMIUM). """
+        self.priority_price: int | None = priority_price
+        """ Стоимость статуса приоритета (Премиум) в рублях. """
         self.id: str = id
         """ ID предмета. """
         self.slug: str = slug
@@ -1706,13 +1711,16 @@ class ItemProfile:
                  name: str, price: int, raw_price: int, seller_type: UserTypes, attachment: FileObject,
                  user: UserProfile, approval_date: str, priority_position: int, views_counter: int | None,
                  fee_multiplier: float, created_at: str, deals_counter: int | None = None,
-                 is_automated: bool | None = None, is_attachments_forbidden: bool | None = None):
+                 is_automated: bool | None = None, is_attachments_forbidden: bool | None = None,
+                 keep_in_sale: bool | None = None):
         self.deals_counter: int | None = deals_counter
         """ Количество продаж этого товара. """
         self.is_automated: bool | None = is_automated
         """ Автоматическая ли выдача товара силами Playerok. """
         self.is_attachments_forbidden: bool | None = is_attachments_forbidden
         """ Скрыты ли картинки товара модерацией. """
+        self.keep_in_sale: bool | None = keep_in_sale
+        """ Оставлять ли товар в продаже после покупки. """
         self.id: str = id
         """ ID предмета. """
         self.slug: str = slug
@@ -2092,13 +2100,15 @@ class Transaction:
                  status_expiration_date: str | None, value: int, fee: int, created_at: str, verified_at: str | None, verified_by: UserProfile | None,
                  completed_at: str | None, completed_by: UserProfile | None, payment_method_id: str | None, is_suspicious: bool | None, sbp_bank_name: str | None,
                  payment_account_value: str | None = None, provider_fee_percent: float | None = None,
-                 auto_claimed_at: str | None = None):
+                 auto_claimed_at: str | None = None, deal_id: str | None = None):
         self.payment_account_value: str | None = payment_account_value
         """ Маскированный реквизит, на который идёт вывод (например, «...1763»). """
         self.provider_fee_percent: float | None = provider_fee_percent
         """ Комиссия способа вывода в процентах (из props.fee). """
         self.auto_claimed_at: str | None = auto_claimed_at
         """ Дата автоматического зачисления. """
+        self.deal_id: str | None = deal_id
+        """ ID связанной сделки (из props.dealId), если транзакция относится к сделке. """
         self.id: str = id
         """ ID транзакции. """
         self.operation: TransactionOperations = operation

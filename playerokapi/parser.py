@@ -1,9 +1,57 @@
-from typing import TYPE_CHECKING
+from logging import getLogger
+from typing import TYPE_CHECKING, Any
 
 from .enums import *
 
 if TYPE_CHECKING:
     from .types import *
+
+_parser_logger = getLogger("playerokapi.parser")
+
+
+def _parse_enum(enum_cls, value: Any):
+    if value is None:
+        return None
+    if isinstance(value, enum_cls):
+        return value
+    return enum_cls.__members__.get(str(value))
+
+
+def _parse_has_problem(value: Any) -> bool | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    # Непонятное ненулевое значение считаем проблемой — выдать товар по спорной сделке хуже, чем не выдать
+    return str(value).strip().lower() not in ("false", "0", "")
+
+
+def _safe_parse(fn, raw: Any, field_name: str, unparsed: list[str], default=None):
+    if raw is None:
+        return default
+    try:
+        return fn(raw)
+    except Exception as e:
+        unparsed.append(field_name)
+        _parser_logger.debug(f"Не удалось разобрать поле '{field_name}' в ответе Playerok: {e}")
+        return default
+
+
+def _safe_parse_list(fn, items: Any, field_name: str, unparsed: list[str]) -> list:
+    if not isinstance(items, list):
+        if items is not None:
+            unparsed.append(field_name)
+        return []
+    result = []
+    for elem in items:
+        try:
+            parsed = fn(elem)
+            if parsed is not None:
+                result.append(parsed)
+        except Exception as e:
+            unparsed.append(field_name)
+            _parser_logger.debug(f"Пропущен элемент списка '{field_name}' в ответе Playerok: {e}")
+    return result
 
 
 def file(data: dict) -> "FileObject":
@@ -144,6 +192,7 @@ def transaction(data: dict) -> "Transaction":
         payment_account_value=payment_account.get("value"),
         provider_fee_percent=props.get("fee"),
         auto_claimed_at=data.get("autoClaimedAt"),
+        deal_id=props.get("dealId"),
         id=data.get("id"),
         operation=TransactionOperations.__members__.get(data.get("operation")),
         direction=TransactionDirections.__members__.get(data.get("direction")),
@@ -294,15 +343,22 @@ def game_category_props(data: dict) -> "GameCategoryProps":
 def game_category_option(data: dict) -> "GameCategoryOption":
     from .types import GameCategoryOption
 
-    if not data:
+    if not data or not isinstance(data, dict):
         return None
+    raw_value = data.get("value")
+    if isinstance(raw_value, bool):
+        value = "true" if raw_value else "false"
+    elif raw_value is None or isinstance(raw_value, str):
+        value = raw_value
+    else:
+        value = str(raw_value)
     return GameCategoryOption(
         id=data.get("id"),
         group=data.get("group"),
         label=data.get("label"),
-        type=GameCategoryOptionTypes.__members__.get(data.get("type")),
+        type=_parse_enum(GameCategoryOptionTypes, data.get("type")),
         field=data.get("field"),
-        value=data.get("value"),
+        value=value,
         value_range_limit=data.get("valueRangeLimit"),
     )
 
@@ -450,18 +506,11 @@ def game_category_instruction_list(data: dict) -> "GameCategoryInstructionList":
 def game_category(data: dict) -> "GameCategory":
     from .types import GameCategory
 
-    if not data:
+    if not data or not isinstance(data, dict):
         return None
-    options = []
-    data_options = data.get("options")
-    if data_options:
-        for option in data_options:
-            options.append(game_category_option(option))
-    agrs = []
-    data_agrs = data.get("agreements")
-    if data_agrs:
-        for agr in data_agrs:
-            agrs.append(game_category_agreement(agr))
+    unparsed: list[str] = []
+    options = _safe_parse_list(game_category_option, data.get("options"), "options", unparsed)
+    agrs = _safe_parse_list(game_category_agreement, data.get("agreements"), "agreements", unparsed)
     return GameCategory(
         id=data.get("id"),
         slug=data.get("slug"),
@@ -470,14 +519,12 @@ def game_category(data: dict) -> "GameCategory":
         game_id=data.get("gameId"),
         obtaining=data.get("obtaining"),
         options=options,
-        props=game_category_props(data.get("props")),
+        props=_safe_parse(game_category_props, data.get("props"), "props", unparsed),
         no_comment_from_buyer=data.get("noCommentFromBuyer"),
         instruction_for_buyer=data.get("instructionForBuyer"),
         instruction_for_seller=data.get("instructionForSeller"),
         use_custom_obtaining=data.get("useCustomObtaining"),
-        auto_confirm_period=GameCategoryAutoConfirmPeriods.__members__.get(
-            data.get("autoConfirmPeriod")
-        ),
+        auto_confirm_period=_parse_enum(GameCategoryAutoConfirmPeriods, data.get("autoConfirmPeriod")),
         auto_moderation_mode=data.get("autoModerationMode"),
         agreements=agrs,
         fee_multiplier=data.get("feeMultiplier"),
@@ -702,87 +749,77 @@ def item_log(data: dict) -> "ItemLog":
 def item(data: dict) -> "Item":
     from .types import Item
 
-    if not data:
+    if not data or not isinstance(data, dict):
         return None
-    attachments = []
-    data_attachments = data.get("attachments")
-    if data_attachments:
-        for att in data_attachments:
-            attachments.append(file(att))
-    data_fields = []
-    data_data_fields = data.get("dataFields")
-    if data_data_fields:
-        for field in data_data_fields:
-            data_fields.append(game_category_data_field(field))
-    return Item(
+    unparsed: list[str] = []
+    attachments = _safe_parse_list(file, data.get("attachments"), "attachments", unparsed)
+    data_fields = _safe_parse_list(game_category_data_field, data.get("dataFields"), "data_fields", unparsed)
+    obj = Item(
         id=data.get("id"),
         slug=data.get("slug"),
         name=data.get("name"),
         description=data.get("description"),
-        obtaining_type=game_category_obtaining_type(data.get("obtainingType")),
+        obtaining_type=_safe_parse(game_category_obtaining_type, data.get("obtainingType"), "obtaining_type", unparsed),
         price=data.get("price"),
         raw_price=data.get("rawPrice"),
         priority_position=data.get("priorityPosition"),
         attachments=attachments,
         attributes=data.get("attributes"),
-        category=game_category(data.get("category")),
+        category=_safe_parse(game_category, data.get("category"), "category", unparsed),
         comment=data.get("comment"),
         data_fields=data_fields,
         fee_multiplier=data.get("feeMultiplier"),
-        game=game_profile(data.get("game")),
+        game=_safe_parse(game_profile, data.get("game"), "game", unparsed),
         seller_type=data.get("sellerType"),
-        status=ItemStatuses.__members__.get(data.get("status")),
-        user=user_profile(data.get("user")),
+        status=_parse_enum(ItemStatuses, data.get("status")),
+        user=_safe_parse(user_profile, data.get("user"), "user", unparsed),
         is_automated=data.get("isAutomated"),
         is_attachments_forbidden=data.get("isAttachmentsForbidden"),
         post_moderation_checked_at=data.get("postModerationCheckedAt"),
+        priority=_parse_enum(PriorityTypes, data.get("priority")),
+        priority_price=data.get("priorityPrice"),
     )
+    obj.unparsed_fields = tuple(dict.fromkeys(unparsed))
+    return obj
 
 
 def my_item(data: dict) -> "MyItem":
     from .types import MyItem
 
-    if not data:
+    if not data or not isinstance(data, dict):
         return None
-    attachments = []
-    data_attachments = data.get("attachments")
-    if data_attachments:
-        for att in data_attachments:
-            attachments.append(file(att))
-    data_fields = []
-    data_data_fields = data.get("dataFields")
-    if data_data_fields:
-        for field in data_data_fields:
-            data_fields.append(game_category_data_field(field))
+    unparsed: list[str] = []
+    attachments = _safe_parse_list(file, data.get("attachments"), "attachments", unparsed)
+    data_fields = _safe_parse_list(game_category_data_field, data.get("dataFields"), "data_fields", unparsed)
 
-    return MyItem(
+    obj = MyItem(
         id=data.get("id"),
         slug=data.get("slug"),
         name=data.get("name"),
         description=data.get("description"),
-        obtaining_type=game_category_obtaining_type(data.get("obtainingType")),
+        obtaining_type=_safe_parse(game_category_obtaining_type, data.get("obtainingType"), "obtaining_type", unparsed),
         price=data.get("price"),
         prev_price=data.get("prevPrice"),
         raw_price=data.get("rawPrice"),
         priority_position=data.get("priorityPosition"),
         attachments=attachments,
         attributes=data.get("attributes"),
-        buyer=user_profile(data.get("buyer")),
-        category=game_category(data.get("category")),
+        buyer=_safe_parse(user_profile, data.get("buyer"), "buyer", unparsed),
+        category=_safe_parse(game_category, data.get("category"), "category", unparsed),
         comment=data.get("comment"),
         data_fields=data_fields,
         fee_multiplier=data.get("feeMultiplier"),
         prev_fee_multiplier=data.get("prevFeeMultiplier"),
         seller_notified_about_fee_change=data.get("sellerNotifiedAboutFeeChange"),
-        game=game_profile(data.get("game")),
+        game=_safe_parse(game_profile, data.get("game"), "game", unparsed),
         seller_type=data.get("sellerType"),
-        status=ItemStatuses.__members__.get(data.get("status")),
-        user=user_profile(data.get("user")),
-        priority=PriorityTypes.__members__.get(data.get("priority")),
+        status=_parse_enum(ItemStatuses, data.get("status")),
+        user=_safe_parse(user_profile, data.get("user"), "user", unparsed),
+        priority=_parse_enum(PriorityTypes, data.get("priority")),
         priority_price=data.get("priorityPrice"),
         status_expiration_date=data.get("statusExpirationDate"),
         status_description=data.get("statusDescription"),
-        status_payment=transaction(data.get("statusPayment")),
+        status_payment=_safe_parse(transaction, data.get("statusPayment"), "status_payment", unparsed),
         views_counter=data.get("viewsCounter"),
         is_editable=data.get("editable", data.get("isEditable")),
         approval_date=data.get("approvalDate"),
@@ -800,24 +837,27 @@ def my_item(data: dict) -> "MyItem":
         sequence=data.get("sequence"),
         post_moderation_checked_at=data.get("postModerationCheckedAt"),
     )
+    obj.unparsed_fields = tuple(dict.fromkeys(unparsed))
+    return obj
 
 
 def item_profile(data: dict) -> "ItemProfile":
     from .types import ItemProfile
 
-    if not data:
+    if not data or not isinstance(data, dict):
         return None
-    return ItemProfile(
+    unparsed: list[str] = []
+    obj = ItemProfile(
         id=data.get("id"),
         slug=data.get("slug"),
-        priority=PriorityTypes.__members__.get(data.get("priority")),
-        status=ItemStatuses.__members__.get(data.get("status")),
+        priority=_parse_enum(PriorityTypes, data.get("priority")),
+        status=_parse_enum(ItemStatuses, data.get("status")),
         name=data.get("name"),
         price=data.get("price"),
         raw_price=data.get("rawPrice"),
-        seller_type=UserTypes.__members__.get(data.get("sellerType")),
-        attachment=file(data.get("attachment")),
-        user=user_profile(data.get("user")),
+        seller_type=_parse_enum(UserTypes, data.get("sellerType")),
+        attachment=_safe_parse(file, data.get("attachment"), "attachment", unparsed),
+        user=_safe_parse(user_profile, data.get("user"), "user", unparsed),
         approval_date=data.get("approvalDate"),
         priority_position=data.get("priorityPosition"),
         views_counter=data.get("viewsCounter"),
@@ -826,7 +866,10 @@ def item_profile(data: dict) -> "ItemProfile":
         deals_counter=data.get("dealsCounter"),
         is_automated=data.get("isAutomated"),
         is_attachments_forbidden=data.get("isAttachmentsForbidden"),
+        keep_in_sale=data.get("keepInSale"),
     )
+    obj.unparsed_fields = tuple(dict.fromkeys(unparsed))
+    return obj
 
 
 def item_by_typename(data: dict) -> "MyItem | Item | ItemProfile | None":
@@ -992,41 +1035,38 @@ def review_list(data: dict) -> "ReviewList":
 def item_deal(data: dict) -> "ItemDeal":
     from .types import ItemDeal
 
-    if not data:
+    if not data or not isinstance(data, dict):
         return None
-    logs = []
-    data_logs: dict[dict] = data.get("logs")
-    if data_logs:
-        for log in data_logs:
-            logs.append(item_log(log))
-    obtaining_fields = []
-    data_obtaining_fields = data.get("obtainingFields")
-    if data_obtaining_fields:
-        for field in data_obtaining_fields:
-            obtaining_fields.append(game_category_data_field(field))
-    return ItemDeal(
+    unparsed: list[str] = []
+    logs = _safe_parse_list(item_log, data.get("logs"), "logs", unparsed)
+    obtaining_fields = _safe_parse_list(
+        game_category_data_field, data.get("obtainingFields"), "obtaining_fields", unparsed
+    )
+    obj = ItemDeal(
         id=data.get("id"),
-        status=ItemDealStatuses.__members__.get(data.get("status")),
+        status=_parse_enum(ItemDealStatuses, data.get("status")),
         status_expiration_date=data.get("statusExpirationDate"),
         status_description=data.get("statusDescription"),
-        direction=ItemDealDirections.__members__.get(data.get("direction")),
+        direction=_parse_enum(ItemDealDirections, data.get("direction")),
         obtaining=data.get("obtaining"),
-        has_problem=data.get("hasProblem"),
+        has_problem=_parse_has_problem(data.get("hasProblem")),
         report_problem_enabled=data.get("reportProblemEnabled"),
-        completed_user=user_profile(data.get("completedBy")),
+        completed_user=_safe_parse(user_profile, data.get("completedBy"), "completed_user", unparsed),
         props=data.get("props"),
         previous_status=data.get("prevStatus"),
         completed_at=data.get("completedAt"),
         created_at=data.get("createdAt"),
         logs=logs,
-        transaction=transaction(data.get("transaction")),
-        user=user_profile(data.get("user")),
-        chat=chat(data.get("chat")),
-        item=item(data.get("item")),
-        review=review(data.get("testimonial")),
+        transaction=_safe_parse(transaction, data.get("transaction"), "transaction", unparsed),
+        user=_safe_parse(user_profile, data.get("user"), "user", unparsed),
+        chat=_safe_parse(chat, data.get("chat"), "chat", unparsed),
+        item=_safe_parse(lambda d: item_by_typename(d) or item(d), data.get("item"), "item", unparsed),
+        review=_safe_parse(review, data.get("testimonial"), "review", unparsed),
         obtaining_fields=obtaining_fields,
         comment_from_buyer=data.get("commentFromBuyer"),
     )
+    obj.unparsed_fields = tuple(dict.fromkeys(unparsed))
+    return obj
 
 
 def item_deal_page_info(data: dict) -> "ItemDealPageInfo":

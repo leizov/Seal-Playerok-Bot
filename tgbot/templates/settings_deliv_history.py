@@ -118,17 +118,49 @@ def delivery_record_text(record: dict | None) -> str:
         lines.append(f'🧾 <b>Сделка:</b> <a href="{url}">#{escape(str(record["deal_id"])[:8])}</a>')
     if record.get("remaining") is not None:
         lines.append(f"📦 <b>Осталось после выдачи:</b> {record.get('remaining')}")
+    if record.get("retried_at"):
+        mode_note = "вручную" if record.get("retried_manual") else (
+            "найдено в чате" if record.get("already_in_chat") else "повторная отправка"
+        )
+        lines.append(f"🔄 <b>Довыдано:</b> {_fmt_time(record.get('retried_at'))} ({mode_note})")
     if record.get("good") is not None:
         lines += ["", "🔑 <b>Выданная строка:</b>", f"<tg-spoiler>{escape(_cut(record.get('good')))}</tg-spoiler>"]
     if record.get("message"):
         lines += ["", "💬 <b>Сообщение покупателю:</b>", f"<blockquote>{escape(_cut(record.get('message')))}</blockquote>"]
     if record.get("status") == STATUS_FAILED:
-        lines += ["", "<i>Сообщение не дошло до покупателя. Строка уже списана со склада — отправьте её вручную.</i>"]
+        lines += ["", "<i>Сообщение не дошло до покупателя. Можно повторить отправку в 1 клик или выдать вручную.</i>"]
+    elif record.get("status") == STATUS_OUT_OF_STOCK:
+        lines += ["", "<i>На складе не хватило товара. Нажмите «📦 Выдать вручную», чтобы отправить товар покупателю.</i>"]
     return "\n".join(lines)
 
 
 def delivery_record_kb(record: dict | None, page: int) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
+    rec_id = int(record.get("id", 0) or 0) if record else 0
+    status = record.get("status") if record else None
+    if record and rec_id and status in (STATUS_FAILED, STATUS_OUT_OF_STOCK):
+        retry_row: list[InlineKeyboardButton] = []
+        if status == STATUS_FAILED:
+            retry_row.append(
+                InlineKeyboardButton(
+                    text="🔁 Повторить выдачу",
+                    callback_data=calls.DeliveryRetryAction(rec_id=rec_id, action="retry", page=page).pack(),
+                )
+            )
+        retry_row.append(
+            InlineKeyboardButton(
+                text="📦 Выдать вручную",
+                callback_data=calls.DeliveryRetryAction(rec_id=rec_id, action="manual", page=page).pack(),
+            )
+        )
+        rows.append(retry_row)
+    if record and record.get("deal_id") and status in (STATUS_FAILED, STATUS_OUT_OF_STOCK):
+        rows.append([
+            InlineKeyboardButton(
+                text="✅ Подтвердить сделку",
+                callback_data=calls.RememberDealId(de_id=str(record["deal_id"]), do="complete").pack(),
+            )
+        ])
     if record and record.get("buyer"):
         rows.append([
             InlineKeyboardButton(

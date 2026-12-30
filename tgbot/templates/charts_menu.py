@@ -1,4 +1,4 @@
-"""Меню перед графиком: величины (1–2), период, ник аккаунта."""
+"""Меню перед графиком: величины (1–4), период, ник аккаунта."""
 from html import escape
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
@@ -7,15 +7,15 @@ from .. import callback_datas as calls
 
 
 CHART_METRICS = {
-    "count": ("📦", "Продажи", "Продажи, шт", "сколько продано"),
-    "sum": ("💰", "Выручка", "Выручка, ₽", "сумма продаж"),
+    "count": ("📦", "Продажи", "Продажи, шт", "количество продаж"),
+    "sum": ("💰", "Выручка", "Выручка, ₽", "сумма продаж после комиссии Playerok"),
     "raises": ("📈", "Поднятия", "Траты на поднятия, ₽", "сколько бот заплатил за поднятия и восстановления"),
-    "net": ("💵", "Чистыми", "Чистыми, ₽", "выручка минус траты на поднятия"),
+    "net": ("💵", "Чистыми", "Чистыми, ₽", "выручка минус возвраты, Премиум и траты на поднятия"),
 }
 
 STATS_CHART_PERIODS = {
     "today": "За сегодня",
-    "calweek": "За неделю",
+    "calweek": "С понедельника",
     "week": "За 7 дней",
     "month": "За месяц",
     "all": "За всё время",
@@ -29,7 +29,7 @@ PRODUCT_CHART_PERIODS = {
 # Заголовки общих графиков
 CHART_TITLES = {
     "today": "Статистика за сегодня",
-    "calweek": "Статистика за неделю",
+    "calweek": "Статистика с понедельника",
     "week": "Статистика за 7 дней",
     "month": "Статистика за месяц",
     "all": "Статистика за всё время",
@@ -50,7 +50,7 @@ def chart_menu_text(scope: str, period: str, prefs: dict, subject: str, account:
     lines = [
         f"📈 <b>График — {escape(subject)}</b>",
         "",
-        "Выберите 1–2 величины и период, затем нажмите «🖼 Нарисовать».",
+        "Выберите 1–4 величины и период, затем нажмите «🖼 Нарисовать».",
         "",
         "<b>Величины:</b>",
     ]
@@ -68,10 +68,13 @@ def chart_menu_text(scope: str, period: str, prefs: dict, subject: str, account:
                      else "<b>Ник аккаунта:</b> виден (нет подключения к Playerok — на графике не будет)")
     else:
         lines.append("<b>Ник аккаунта:</b> скрыт")
-    if len(prefs["metrics"]) == 2:
+    if len(prefs["metrics"]) >= 2:
         units = {"шт" if m == "count" else "₽" for m in prefs["metrics"]}
-        lines.append("<i>Обе величины в рублях — будут на одной шкале.</i>" if len(units) == 1
-                     else "<i>Разные единицы — две панели, у каждой своя шкала.</i>")
+        lines.append(
+            "<i>Все выбранные величины в рублях — будут на одной шкале.</i>"
+            if len(units) == 1
+            else "<i>Две панели: сверху «Продажи, шт», снизу рублёвые величины на общей шкале.</i>"
+        )
     if raises_note and any(m in ("raises", "net") for m in prefs["metrics"]):
         lines += ["", f"ℹ️ {raises_note}"]
     return "\n".join(lines)

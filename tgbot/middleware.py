@@ -157,26 +157,29 @@ class ErrorMiddleware(BaseMiddleware):
             handler_name = getattr(handler, "__name__", "Unknown handler")
             handler_module = getattr(handler, "__module__", "Unknown module")
             
-            # Логируем ошибку с подробной информацией
+            from core.text import esc, mask_secrets, safe_error
+
+            # Логируем ошибку с подробной информацией (секреты замаскированы)
             logger.error(
                 f"\n{'='*80}\n"
                 f"ERROR IN ROUTER HANDLER\n"
                 f"{'='*80}\n"
                 f"Handler: {handler_module}.{handler_name}\n"
                 f"Event Type: {event_type}\n"
-                f"Event Info: {event_info}\n"
+                f"Event Info: {mask_secrets(event_info)}\n"
                 f"User ID: {user_id} (@{username})\n"
-                f"Error: {type(e).__name__}: {str(e)}\n"
+                f"Error: {type(e).__name__}: {safe_error(e)}\n"
                 f"{'-'*80}\n"
-                f"Traceback:\n{error_traceback}"
+                f"Traceback:\n{mask_secrets(error_traceback)}"
                 f"{'='*80}\n"
             )
             
             # Пытаемся отправить пользователю сообщение об ошибке
             try:
+                error_summary = esc(f"{type(e).__name__}: {safe_error(e, limit=200)}")
                 error_message = (
                     "⚠️ <b>Произошла ошибка при обработке запроса</b>\n\n"
-                    f"<code>{type(e).__name__}: {str(e)[:200]}</code>\n\n"
+                    f"<code>{error_summary}</code>\n\n"
                     "Ошибка была записана в лог. Попробуйте повторить действие позже."
                 )
                 

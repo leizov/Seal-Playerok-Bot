@@ -262,6 +262,7 @@ def _probe_playerok_account(config: dict):
 
     api_cfg = (config or {}).get("playerok", {}).get("api", {})
     return Account(
+        api_key=api_cfg.get("api_key", ""),
         token=api_cfg.get("token", ""),
         cookies=api_cfg.get("cookies", ""),
         user_agent=api_cfg.get("user_agent", ""),

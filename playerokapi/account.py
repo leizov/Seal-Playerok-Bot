@@ -28,6 +28,12 @@ from .enums import *
 import websocket
 
 try:
+    from core.request_gate import RequestGate, get_default_request_gate
+except Exception:
+    RequestGate = None
+    get_default_request_gate = None
+
+try:
     from core.error_stats import (
         record_playerok_request_error as _record_playerok_request_error,
         record_playerok_request_success as _record_playerok_request_success,
@@ -42,6 +48,9 @@ except Exception:
 # «Operation timed out ... bytes received» уже после отправки — тогда исход неизвестен.
 _PRE_SEND_CURL_CODES = {5, 6, 7, 97}
 
+KEY_GRAPHQL_URL = "https://public-api.playerok.com/v2/graphql"
+KEY_WS_URL = "wss://public-api.playerok.com/v2/graphql"
+
 AUTH_COOKIES = ("token", "access", "refresh")
 REFRESH_URL = "https://sapi.playerok.com/auth/v1/auth/refresh"
 REFRESH_AHEAD = 90  # продлеваем сессию заранее — за 1.5 минуты до истечения access (живёт 15 мин)
@@ -52,6 +61,35 @@ DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
 )
+
+
+def clean_api_key(api_key: str | None) -> str | None:
+    if not api_key:
+        return None
+    key = str(api_key).strip()
+    if key[:7].lower() in ("bearer", "bearer "):
+        # из инструкции Playerok ключ часто копируют вместе с префиксом Bearer
+        key = key[7:].strip()
+    if not key:
+        return None
+    if not key.isascii() or not key.isprintable() or any(ch.isspace() for ch in key):
+        raise ValueError("В API-ключе Playerok не должно быть пробелов, переносов строк и не-ASCII символов")
+    return key
+
+
+def server_clock_offset(resp: Any) -> float | None:
+    """На сколько секунд часы Playerok впереди часов ПК (по HTTP-заголовку Date)."""
+    try:
+        headers = getattr(resp, "headers", None)
+        date_header = headers.get("Date") if headers is not None else None
+        if not date_header:
+            return None
+        dt = parsedate_to_datetime(date_header)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp() - time.time()
+    except Exception:
+        return None
 
 
 def _jwt_claims(token: str | None) -> dict:
@@ -370,11 +408,16 @@ class Account:
             on_cookies_update: Callable[[dict[str, str]], None] | None = None,
             on_session_ended: Callable[[], None] | None = None,
             persist_cookies: bool = True,
+            api_key: str | None = None,
+            request_gate: Any | None = None,
         ):
+        cleaned_api_key = clean_api_key(api_key) or ""
         if hasattr(self, "_initialized"):
             # Singleton Account может остаться в полусозданном состоянии
             # (например, если инициализация оборвалась до создания curl-сессии).
             # Повторный вызов __init__ должен уметь восстановить рабочее состояние.
+            prev_api_key = getattr(self, "api_key", "")
+            self.api_key = cleaned_api_key
             self.token = token
             self.user_agent = user_agent
             self.auid = auid
@@ -383,6 +426,8 @@ class Account:
             self.requests_timeout = requests_timeout
             self.proxy = proxy
             self.base_url = "https://playerok.com"
+            if not hasattr(self, "clock_offset"):
+                self.clock_offset = 0.0
             if not hasattr(self, "_cookie_header"):
                 self._cookie_header = ""
             if not hasattr(self, "cookies"):
@@ -397,11 +442,18 @@ class Account:
                 self.on_cookies_update = on_cookies_update
             if on_session_ended is not None or not hasattr(self, "on_session_ended"):
                 self.on_session_ended = on_session_ended
+            if request_gate is not None:
+                self._request_gate = request_gate
+            elif not hasattr(self, "_request_gate") or self._request_gate is None:
+                self._request_gate = get_default_request_gate() if get_default_request_gate else None
 
             self._init_auth_refresh_state()
+            if prev_api_key != self.api_key:
+                self._key_rejected = False
+                self._key_notified_until = 0.0
 
             if self.proxy:
-                if self.proxy.startswith("socks5://") or self.proxy.startswith("socks4://"):
+                if self.proxy.startswith(("socks5://", "socks5h://", "socks4://")):
                     self.__proxy_string = self.proxy
                 else:
                     clean_proxy = self.proxy.replace("https://", "").replace("http://", "")
@@ -438,6 +490,8 @@ class Account:
                 raise
             return
 
+        self.api_key: str = cleaned_api_key
+        """ API-ключ Playerok (`plk_...`), выпускается на playerok.com/api-keys. """
         self.token = token
         """ Токен сессии аккаунта. """
         self.user_agent = user_agent
@@ -450,6 +504,8 @@ class Account:
         self.proxy = proxy
         """ Прокси. """
         self.base_url = "https://playerok.com"
+        self.clock_offset: float = 0.0
+        """ На сколько секунд часы Playerok впереди часов ПК. """
         self._cookie_header = ""
         self.cookies: dict[str, str] = {}
         self._last_cookie_persist_ts = 0.0
@@ -458,11 +514,12 @@ class Account:
 
         self.on_cookies_update = on_cookies_update
         self.on_session_ended = on_session_ended
+        self._request_gate = request_gate or (get_default_request_gate() if get_default_request_gate else None)
         self._init_auth_refresh_state()
 
         # Обработка разных типов прокси
         if self.proxy:
-            if self.proxy.startswith('socks5://') or self.proxy.startswith('socks4://'):
+            if self.proxy.startswith(("socks5://", "socks5h://", "socks4://")):
                 # SOCKS прокси оставляем как есть
                 self.__proxy_string = self.proxy
             else:
@@ -531,6 +588,10 @@ class Account:
             self._refresh_blocked_until = 0.0
             self._refresh_retry_at = 0.0
             self._access_expires_at = None
+        if not hasattr(self, "_key_rejected"):
+            self._key_rejected = False
+        if not hasattr(self, "_key_notified_until"):
+            self._key_notified_until = 0.0
 
     def _sync_auth_refresh_key(self) -> None:
         auth_key = (self.cookies.get("token"), self.cookies.get("refresh"))
@@ -667,6 +728,8 @@ class Account:
 
     def _absorb_auth_cookies(self, resp: Any) -> bool:
         # колбэк здесь не зовём: вызывающий сделает это сам через _notify_cookies_update, когда отпустит _auth_lock
+        if getattr(self, "api_key", ""):
+            return False
         new = _auth_set_cookies(resp)
         if not new:
             return False
@@ -778,6 +841,8 @@ class Account:
 
         :return: `refreshed`, `session-ended`, `no-refresh-session`, `not-applicable` или `failed`.
         """
+        if getattr(self, "api_key", ""):
+            return "not-applicable"
         with self._auth_lock:
             if generation is not None and generation != self._auth_generation:
                 return "refreshed"
@@ -839,19 +904,51 @@ class Account:
             return status
 
         self.__logger.warning(f"Playerok не продлил сессию: {status}")
-        if status == "session-ended" and self.on_session_ended:
-            try:
-                self.on_session_ended()
-            except Exception:
-                self.__logger.debug(f"Ошибка в on_session_ended: {traceback.format_exc()}")
+        if status == "session-ended":
+            self._notify_session_ended()
         return status
+
+    def _notify_session_ended(self) -> None:
+        if not self.on_session_ended:
+            return
+        try:
+            self.on_session_ended()
+        except Exception:
+            self.__logger.debug(f"Ошибка в on_session_ended: {traceback.format_exc()}")
+
+    @staticmethod
+    def _to_full_query(payload: dict) -> dict:
+        """Преобразует persisted GET-запрос в полный POST GraphQL-запрос для public-api.playerok.com/v2/graphql."""
+        if not isinstance(payload, dict) or "query" in payload:
+            return payload
+        op_name = payload.get("operationName")
+        if not op_name or op_name not in QUERIES:
+            return payload
+        query_text = QUERIES[op_name]
+        raw_vars = payload.get("variables")
+        if isinstance(raw_vars, str):
+            try:
+                variables = json.loads(raw_vars)
+            except Exception:
+                variables = {}
+        elif isinstance(raw_vars, dict):
+            variables = dict(raw_vars)
+        else:
+            variables = {}
+        if "$hasSupportAccess: Boolean!" in query_text and "hasSupportAccess" not in variables:
+            variables["hasSupportAccess"] = False
+        return {
+            "operationName": op_name,
+            "query": query_text,
+            "variables": variables,
+        }
 
     def ensure_fresh_access(self) -> bool:
         """
         Заранее продлевает сессию, если access-токен истёк или вот-вот истечёт.
         Вызывается сама перед каждым запросом.
         """
-        if not self._refresh_token() or time.time() < self._refresh_blocked_until:
+        if getattr(self, "api_key", "") or not self._refresh_token() or time.time() < self._refresh_blocked_until:
             return False
         expires_at = self._access_expires_at
         if expires_at is not None and expires_at - time.time() > REFRESH_AHEAD:
@@ -944,6 +1041,8 @@ class Account:
         self._sync_auth_refresh_key()
 
     def _sync_cookies_from_response(self, response: CurlResponse | None) -> None:
+        if getattr(self, "api_key", ""):
+            return
         merged = self._normalize_cookie_map(getattr(self, "cookies", None))
 
         def _merge_cookie_container(container: Any) -> None:
@@ -1506,18 +1605,25 @@ class Account:
         self.proxy = proxy
 
         if self.proxy:
-            if self.proxy.startswith('socks5://') or self.proxy.startswith('socks4://'):
-                self.__proxy_string = self.proxy
-            else:
-                clean_proxy = self.proxy.replace('https://', '').replace('http://', '')
-                self.__proxy_string = f"http://{clean_proxy}"
+            try:
+                from core.proxy_utils import get_proxy_string_for_request, format_proxy_display
+                self.__proxy_string = get_proxy_string_for_request(self.proxy) or None
+                masked_display = format_proxy_display(self.proxy)
+            except Exception:
+                if self.proxy.lower().startswith(("socks5://", "socks5h://", "socks4://")):
+                    self.__proxy_string = self.proxy
+                else:
+                    clean_proxy = self.proxy.replace("https://", "").replace("http://", "")
+                    self.__proxy_string = f"http://{clean_proxy}"
+                masked_display = "***"
         else:
             self.__proxy_string = None
+            masked_display = "отключён"
 
         self._prepare_playwright_runtime_paths()
         # Пересоздаём клиенты с новым прокси
         self._refresh_clients()
-        self.__logger.info(f"Прокси обновлён: {self.__proxy_string or 'отключён'}")
+        self.__logger.info(f"Прокси обновлён: {masked_display}")
 
     @staticmethod
     def _build_ws_subscription_id(subscription_id: str | None = None) -> str:
@@ -2113,9 +2219,9 @@ class Account:
 
     def request(self, method: Literal["get", "post"], url: str, headers: dict[str, str],
                 payload: dict[str, str] | None = None, files: dict | None = None,
-                multipart: CurlMime | None = None, idempotent: bool = True) -> CurlResponse:
+                multipart: CurlMime | None = None, idempotent: bool | None = None) -> CurlResponse:
         """
-        Отправляет запрос на сервер playerok.com.
+        Отправляет запрос на сервер playerok.com (или public-api.playerok.com при работе по API-ключу).
 
         :param method: Метод запроса: post, get.
         :type method: `str`
@@ -2136,112 +2242,163 @@ class Account:
         :type multipart: `CurlMime` or `None`
 
         :param idempotent: Можно ли повторять запрос, если неизвестно, выполнил ли его сервер.
-            False — для платных действий: при таймауте после отправки, обрыве или 5xx
-            вместо повтора возбуждается `RequestOutcomeUnknownError`.
-        :type idempotent: `bool`
+            Если None — определяется автоматически (GET и read-only GraphQL query — True,
+            мутации — False: при таймауте после отправки или 5xx вместо повтора
+            возбуждается `RequestOutcomeUnknownError`).
+        :type idempotent: `bool` or `None`
 
         :return: Ответ запроса.
         :rtype: `curl_cffi.requests.Response`
         """
-
+        headers = dict(headers or {})
         user_agent = self.user_agent if self.user_agent else DEFAULT_USER_AGENT
 
         chrome_version = "143.0.0.0"  # По умолчанию
         if "Chrome/" in user_agent:
             try:
                 chrome_version = user_agent.split("Chrome/")[1].split(" ")[0]
-            except:
+            except Exception:
                 pass
 
         try:
-            x_gql_op = payload.get("operationName", "viewer")
-        except:
+            x_gql_op = payload.get("operationName", "viewer") if isinstance(payload, dict) else "viewer"
+        except Exception:
             x_gql_op = "viewer"
-        _headers = {
-            "accept": "*/*",
-            "accept-language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
-            "apollo-require-preflight": "true",
-            "apollographql-client-name": "web",
-            "content-type": "application/json",
-            "origin": "https://playerok.com",
-            "priority": "u=1, i",
-            "referer": "https://playerok.com/",
-            "sec-ch-ua": f'"Chromium";v="{chrome_version}", "Not=A?Brand";v="24", "Google Chrome";v="{chrome_version}"',
-            "sec-ch-ua-arch": '"x86"',
-            "sec-ch-ua-bitness": '"64"',
-            "sec-ch-ua-full-version": f'"{chrome_version}"',
-            "sec-ch-ua-full-version-list": f'"Chromium";v="{chrome_version}", "Not=A?Brand";v="24.0.0.0", "Google Chrome";v="{chrome_version}"',
-            "sec-ch-ua-mobile": "?0",
-            "sec-ch-ua-model": '""',
-            "sec-ch-ua-platform": '"Windows"',
-            "sec-ch-ua-platform-version": '"15.0.0"',
-            "sec-fetch-dest": "empty",
-            "sec-fetch-mode": "cors",
-            "sec-fetch-site": "same-origin",
-            "x-gql-op": x_gql_op,
-            "x-gql-path": "/",
-            "x-apollo-operation-name": x_gql_op,
-            "x-timezone-offset": "-180",
-        }
+
+        # Определяем идемпотентность ДО возможного перевода GET persisted query -> POST full query
+        if idempotent is None:
+            if method == "get":
+                idempotent = True
+            elif isinstance(payload, dict):
+                op_name = payload.get("operationName")
+                query_str = str(payload.get("query") or "").lstrip()
+                if op_name in ("viewer", "markChatAsRead") or query_str.startswith("query"):
+                    idempotent = True
+                elif query_str.startswith("mutation") or files or multipart:
+                    idempotent = False
+                elif op_name in PERSISTED_QUERIES:
+                    idempotent = True
+                else:
+                    idempotent = False
+            else:
+                idempotent = not bool(files or multipart)
 
         request_cookie_override = str(getattr(self, "_request_cookie_override", "") or "").strip()
-        if not request_cookie_override:
-            self.ensure_fresh_access()
-        auth_generation = self._auth_generation
+        api_key = str(getattr(self, "api_key", "") or "").strip()
+        with_key = bool(api_key) and not request_cookie_override and url.rstrip("/") == f"{self.base_url}/graphql"
 
-        if request_cookie_override:
-            headers["cookie"] = request_cookie_override
+        if with_key:
+            url = KEY_GRAPHQL_URL
+            _headers = {
+                "accept": "*/*",
+                "accept-language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+                "apollo-require-preflight": "true",
+                "authorization": f"Bearer {api_key}",
+                "content-type": "application/json",
+                "user-agent": user_agent,
+                "x-apollo-operation-name": x_gql_op,
+            }
+            headers.pop("cookie", None)
+            headers.pop("Cookie", None)
+            headers = {**_headers, **headers}
+            auth_generation = self._auth_generation
+            if method == "get" and isinstance(payload, dict):
+                full_payload = self._to_full_query(payload)
+                if full_payload is not payload:
+                    method, payload = "post", full_payload
         else:
-            resolved_cookie_header = self._build_default_cookie_header()
-            if resolved_cookie_header:
-                headers["cookie"] = resolved_cookie_header
-            elif self.token:
-                headers["cookie"] = f"token={self.token}"
-        # if self.auid:
-        #     headers['cookie'] += f'; auid={self.auid}'
-        headers["user-agent"] = user_agent
-        headers = {**_headers, **headers}
+            _headers = {
+                "accept": "*/*",
+                "accept-language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+                "apollo-require-preflight": "true",
+                "apollographql-client-name": "web",
+                "content-type": "application/json",
+                "origin": "https://playerok.com",
+                "priority": "u=1, i",
+                "referer": "https://playerok.com/",
+                "sec-ch-ua": f'"Chromium";v="{chrome_version}", "Not=A?Brand";v="24", "Google Chrome";v="{chrome_version}"',
+                "sec-ch-ua-arch": '"x86"',
+                "sec-ch-ua-bitness": '"64"',
+                "sec-ch-ua-full-version": f'"{chrome_version}"',
+                "sec-ch-ua-full-version-list": f'"Chromium";v="{chrome_version}", "Not=A?Brand";v="24.0.0.0", "Google Chrome";v="{chrome_version}"',
+                "sec-ch-ua-mobile": "?0",
+                "sec-ch-ua-model": '""',
+                "sec-ch-ua-platform": '"Windows"',
+                "sec-ch-ua-platform-version": '"15.0.0"',
+                "sec-fetch-dest": "empty",
+                "sec-fetch-mode": "cors",
+                "sec-fetch-site": "same-origin",
+                "x-gql-op": x_gql_op,
+                "x-gql-path": "/",
+                "x-apollo-operation-name": x_gql_op,
+                "x-timezone-offset": "-180",
+            }
+
+            if not request_cookie_override:
+                self.ensure_fresh_access()
+            auth_generation = self._auth_generation
+
+            if request_cookie_override:
+                headers["cookie"] = request_cookie_override
+            else:
+                resolved_cookie_header = self._build_default_cookie_header()
+                if resolved_cookie_header:
+                    headers["cookie"] = resolved_cookie_header
+                elif self.token:
+                    headers["cookie"] = f"token={self.token}"
+            headers["user-agent"] = user_agent
+            headers = {**_headers, **headers}
 
         def make_req():
-            if not hasattr(self, "_Account__curl_session") or self.__curl_session is None:
-                self._refresh_clients()
+            def _execute_http():
+                if not hasattr(self, "_Account__curl_session") or self.__curl_session is None:
+                    self._refresh_clients()
 
-            if method == "get":
-                r = self.__curl_session.get(
-                    url=url,
-                    params=payload,
-                    headers=headers
-                )
-            elif method == "post":
-                if files:
-                    # Для запросов с файлами убираем content-type (будет multipart)
-                    headers_no_ct = {k: v for k, v in headers.items() if k.lower() != 'content-type'}
-                    r = self.__curl_session.post(
+                if method == "get":
+                    r = self.__curl_session.get(
                         url=url,
-                        data=payload,
-                        headers=headers_no_ct,
-                        files=files,
-                    )
-
-                elif multipart:
-                    headers_no_ct = {k: v for k, v in headers.items() if k.lower() != 'content-type'}
-                    r = self.__curl_session.post(
-                        url=url,
-                        data=payload,
-                        headers=headers_no_ct,
-                        multipart=multipart
-                    )
-
-                else:
-                    r = self.__curl_session.post(
-                        url=url,
-                        json=payload,
+                        params=payload,
                         headers=headers
                     )
-            self._drop_jar_auth_cookies()
-            if not request_cookie_override and self._absorb_auth_cookies(r):
-                self._notify_cookies_update()
-            return r
+                elif method == "post":
+                    if files:
+                        # Для запросов с файлами убираем content-type (будет multipart)
+                        headers_no_ct = {k: v for k, v in headers.items() if k.lower() != 'content-type'}
+                        r = self.__curl_session.post(
+                            url=url,
+                            data=payload,
+                            headers=headers_no_ct,
+                            files=files,
+                        )
+
+                    elif multipart:
+                        headers_no_ct = {k: v for k, v in headers.items() if k.lower() != 'content-type'}
+                        r = self.__curl_session.post(
+                            url=url,
+                            data=payload,
+                            headers=headers_no_ct,
+                            multipart=multipart
+                        )
+
+                    else:
+                        r = self.__curl_session.post(
+                            url=url,
+                            json=payload,
+                            headers=headers
+                        )
+                self._drop_jar_auth_cookies()
+                offset = server_clock_offset(r)
+                if offset is not None:
+                    self.clock_offset = offset
+                if not with_key and not request_cookie_override and self._absorb_auth_cookies(r):
+                    self._notify_cookies_update()
+                return r
+
+            gate = getattr(self, "_request_gate", None)
+            if gate is not None:
+                with gate.hold():
+                    return _execute_http()
+            return _execute_http()
 
         cloudflare_signatures = [
             "<title>Just a moment...</title>",
@@ -2466,6 +2623,27 @@ class Account:
                 time.sleep(delay)
                 continue
 
+            if with_key:
+                if resp.status_code == 401:
+                    can_repeat = not files and not multipart
+                    if can_repeat and not self._key_rejected and not auth_retried:
+                        # с 401 запрос не выполнялся — переспрашиваем один раз на случай сбоя
+                        auth_retried = True
+                        time.sleep(1)
+                        attempt -= 1
+                        skip_session_recreate = True
+                        continue
+                    self._key_rejected = True
+                    with self._auth_lock:
+                        notify = time.time() >= self._key_notified_until
+                        if notify:
+                            self._key_notified_until = time.time() + SESSION_ENDED_BLOCK
+                    if notify:
+                        self.__logger.warning("⚠️ Playerok не принял API-ключ (401 Unauthorized)")
+                        self._notify_session_ended()
+                    raise UnauthorizedError()
+                self._key_rejected = False
+
             response_json: dict[str, Any] | None = None
             try:
                 parsed_json = resp.json()
@@ -2477,7 +2655,8 @@ class Account:
             # access истёк или Playerok отозвал токен — продлеваем сессию и повторяем запрос
             # (файлы/multipart повторно не шлём: их потоки могли быть прочитаны — но сессию продлеваем для следующих запросов)
             if (
-                not request_cookie_override
+                not with_key
+                and not request_cookie_override
                 and not auth_retried
                 and self._is_unauthenticated(response_json)
             ):
@@ -2556,6 +2735,9 @@ class Account:
 
                 if retriable_graphql and attempt < max_attempts:
                     delay = _retry_delay(attempt, resp.headers.get("Retry-After") if is_rate_limit else None)
+                    gate = getattr(self, "_request_gate", None)
+                    if gate is not None and is_rate_limit:
+                        gate.pause(delay)
                     self.__logger.warning(
                         f"⚠️ GraphQL retryable error ({graphql_kind}) "
                         f"(попытка {attempt}/{max_attempts}), повтор через {delay:.1f} сек..."
@@ -2569,7 +2751,7 @@ class Account:
 
             if resp.status_code != 200:
                 status_code = _to_int(resp.status_code) or 0
-                retriable_http = status_code == 429 or (500 <= status_code <= 599 and idempotent)
+                retriable_http = status_code == 429 or (status_code in (502, 503) and idempotent) or (500 <= status_code <= 599 and idempotent)
                 retry_exhausted = attempt >= max_attempts or not retriable_http
                 last_failed_response = resp
 
@@ -2600,6 +2782,9 @@ class Account:
 
                 if retriable_http and attempt < max_attempts:
                     delay = _retry_delay(attempt, resp.headers.get("Retry-After") if status_code == 429 else None)
+                    gate = getattr(self, "_request_gate", None)
+                    if gate is not None and status_code in (429, 502, 503):
+                        gate.pause(delay)
                     self.__logger.warning(
                         f"⚠️ HTTP retryable error ({status_code}) "
                         f"(попытка {attempt}/{max_attempts}), повтор через {delay:.1f} сек..."

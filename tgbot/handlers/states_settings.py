@@ -41,25 +41,14 @@ def is_eng_str(str: str):
 
 def normalize_proxy_format(proxy: str) -> str:
     """
-    Нормализует прокси в формат user:password@ip:port.
-    Поддерживаемые форматы:
-    - ip:port → ip:port (без изменений)
-    - user:password@ip:port → user:password@ip:port (без изменений)
-    - ip:port:user:password в†’ user:password@ip:port
+    Нормализует прокси в формат user:password@host:port (поддерживаются IPv4, домены, IPv6, socks5h://).
     """
-    ip_pattern = r'(?:25[0-5]|2[0-4]\d|1\d{2}|[1-9]?\d)'
-    # Формат: ip:port:user:password
-    pattern_new_format = re.compile(
-        rf'^({ip_pattern}\.{ip_pattern}\.{ip_pattern}\.{ip_pattern}):(\d+):([^:]+):([^:]+)$'
-    )
-    match = pattern_new_format.match(proxy)
-    if match:
-        ip = match.group(1)
-        port = match.group(2)
-        user = match.group(3)
-        password = match.group(4)
-        return f"{user}:{password}@{ip}:{port}"
-    return proxy
+    from core.proxy_utils import normalize_proxy
+
+    try:
+        return normalize_proxy(proxy)
+    except ValueError:
+        return str(proxy or "").strip()
 
 
 def _parse_cookie_header(cookie_header: str) -> dict[str, str]:
@@ -305,6 +294,76 @@ async def _handle_waiting_for_token_input(message: types.Message, state: FSMCont
     )
 
 
+@router.message(states.SettingsStates.waiting_for_api_key, F.text)
+async def handler_waiting_for_api_key(message: types.Message, state: FSMContext):
+    from core.text import esc, mask_api_key, safe_error
+    from playerokapi.account import clean_api_key
+    from .states_system import _probe_playerok_api_key, _attempt_playerok_reconnect
+
+    raw_text = message.text or ""
+    try:
+        await message.delete()
+    except Exception:
+        pass
+
+    try:
+        await state.set_state(None)
+        cleaned_key = clean_api_key(raw_text)
+        if not cleaned_key or len(cleaned_key) < 8:
+            raise ValueError("API-ключ слишком короткий или пустой. Скопируйте ключ с playerok.com/api-keys целиком.")
+
+        config = sett.get("config")
+        api_cfg = config["playerok"]["api"]
+        await throw_float_message(
+            state=state,
+            message=message,
+            text=templ.settings_account_float_text("⏳ Проверяю API-ключ Playerok тестовым запросом..."),
+            reply_markup=templ.back_kb(calls.SettingsNavigation(to="account").pack()),
+            delete_user_message=False,
+        )
+
+        probe_ok, probe_msg = await _probe_playerok_api_key(
+            api_key=cleaned_key,
+            proxy=str(api_cfg.get("proxy") or ""),
+            requests_timeout=int(api_cfg.get("requests_timeout") or 10),
+        )
+        if not probe_ok:
+            raise Exception(
+                "❌ <b>API-ключ не прошёл проверку</b>\n\n"
+                f"Причина: <code>{esc(safe_error(probe_msg))}</code>\n\n"
+                "Конфиг не изменён. Проверьте ключ на playerok.com/api-keys и попробуйте ещё раз."
+            )
+
+        sett.edit("config", lambda cfg: cfg["playerok"]["api"].__setitem__("api_key", cleaned_key))
+        logger.info(f"🔑 API-ключ Playerok обновлён через Telegram ({mask_api_key(cleaned_key)})")
+
+        reconnected, reconnect_msg = await _attempt_playerok_reconnect()
+        status_note = (
+            f"🌊 {esc(reconnect_msg)}"
+            if reconnected
+            else f"⚠️ Ключ сохранён, но переподключение не удалось: <code>{esc(safe_error(reconnect_msg))}</code>"
+        )
+        await throw_float_message(
+            state=state,
+            message=message,
+            text=templ.settings_account_float_text(
+                f"🦭✅ <b>API-ключ подключён!</b> (<code>{esc(mask_api_key(cleaned_key))}</code>)\n"
+                f"{esc(probe_msg)}\n\n"
+                f"{status_note}"
+            ),
+            reply_markup=templ.back_kb(calls.SettingsNavigation(to="account").pack()),
+            delete_user_message=False,
+        )
+    except Exception as e:
+        await throw_float_message(
+            state=state,
+            message=message,
+            text=templ.settings_account_float_text(safe_error(e)),
+            reply_markup=templ.back_kb(calls.SettingsNavigation(to="account").pack()),
+            delete_user_message=False,
+        )
+
+
 @router.message(states.SettingsStates.waiting_for_token, F.text)
 @router.message(states.SettingsStates.waiting_for_token, F.document)
 async def handler_waiting_for_token(message: types.Message, state: FSMContext):
@@ -328,9 +387,8 @@ async def handler_waiting_for_user_agent(message: types.Message, state: FSMConte
         if ua_error:
             raise Exception(ua_error)
 
-        config = sett.get("config")
-        config["playerok"]["api"]["user_agent"] = message.text.strip()
-        sett.set("config", config)
+        new_ua = message.text.strip()
+        sett.edit("config", lambda cfg: cfg["playerok"]["api"].__setitem__("user_agent", new_ua))
         
         logger.info(f"🎩 User-Agent изменён через Telegram")
 

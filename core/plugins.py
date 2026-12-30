@@ -280,50 +280,108 @@ async def deactivate_plugin(plugin_uuid: UUID) -> bool:
 
 async def reload_plugin(plugin_uuid: UUID) -> bool:
     """
-    Перезагружает плагин (деактивирует и импортирует снова).
-    
+    Перезагружает плагин: деактивирует, очищает все подмодули плагина в sys.modules
+    и импортирует заново. При ошибке импорта откатывает sys.modules и восстанавливает
+    предыдущую рабочую версию плагина.
+
     :param plugin_uuid: UUID плагина.
     :type plugin_uuid: `uuid.UUID`
 
     :return: True, если плагин был перезагружен. False, если не был перезагружен.
     :rtype: `bool`
-    
-    ВНИМАНИЕ: Эта функция может вызывать проблемы с дублированием роутеров.
-    Рекомендуется использовать полный перезапуск бота через /restart для обновления плагинов.
     """
-    try:
-        plugin = get_plugin_by_uuid(plugin_uuid)
-        if not plugin:
-            logger.error(f"{Fore.LIGHTRED_EX}Плагин с UUID {plugin_uuid} не найден")
-            return False
-        
-        # Деактивируем плагин
-        await _deactivate_plugin(plugin)
-        
-        # Удаляем модуль из sys.modules
-        module_name = f"plugins.{plugin._dir_name}"
-        if module_name in sys.modules:
-            del sys.modules[module_name]
-        
-        # Импортируем модуль заново
-        importlib.import_module(module_name)
-        
-        # Обновляем данные плагина из перезагруженного модуля
-        module = sys.modules[module_name]
-        if hasattr(module, "PLAYEROK_EVENT_HANDLERS"):
-            plugin.playerok_event_handlers = {}
-            for key, funcs in module.PLAYEROK_EVENT_HANDLERS.items():
-                plugin.playerok_event_handlers.setdefault(key, []).extend(funcs)
-        if hasattr(module, "TELEGRAM_BOT_ROUTERS"):
-            plugin.telegram_bot_routers = list(module.TELEGRAM_BOT_ROUTERS)
-        
-        # Активируем плагин заново
-        await _activate_plugin(plugin)
+    plugin = get_plugin_by_uuid(plugin_uuid)
+    if not plugin:
+        logger.error(f"{Fore.LIGHTRED_EX}Плагин с UUID {plugin_uuid} не найден")
+        return False
 
+    if plugin._dir_name.startswith("pyd_"):
+        logger.warning(
+            f"{Fore.YELLOW}Скомпилированный плагин {plugin.meta.name} не поддерживает hot-reload — используйте /restart"
+        )
+        return False
+
+    module_name = f"plugins.{plugin._dir_name}"
+    prefix = module_name + "."
+
+    prev_enabled = bool(plugin.enabled)
+    prev_handlers = {k: list(v) for k, v in (plugin.playerok_event_handlers or {}).items()}
+    prev_routers = list(plugin.telegram_bot_routers or [])
+    prev_commands = list(plugin.bot_commands or [])
+    prev_meta = plugin.meta
+
+    # Снимок всех загруженных модулей и подмодулей плагина для отката при ошибке
+    module_snapshot = {
+        name: mod
+        for name, mod in list(sys.modules.items())
+        if name == module_name or name.startswith(prefix)
+    }
+
+    try:
+        if prev_enabled:
+            await _deactivate_plugin(plugin)
+
+        # Удаляем сам модуль и все его подмодули из sys.modules
+        for name in list(module_snapshot.keys()):
+            sys.modules.pop(name, None)
+        importlib.invalidate_caches()
+
+        # Импортируем плагин заново
+        module = importlib.import_module(module_name)
+
+        # Обновляем данные плагина из перезагруженного модуля
+        if hasattr(module, "PLAYEROK_EVENT_HANDLERS"):
+            new_handlers: dict = {}
+            for key, funcs in (module.PLAYEROK_EVENT_HANDLERS or {}).items():
+                new_handlers.setdefault(key, []).extend(funcs)
+            plugin.playerok_event_handlers = new_handlers
+        if hasattr(module, "TELEGRAM_BOT_ROUTERS"):
+            plugin.telegram_bot_routers = list(module.TELEGRAM_BOT_ROUTERS or [])
+        if hasattr(module, "BOT_COMMANDS"):
+            if callable(module.BOT_COMMANDS):
+                plugin.bot_commands = list(module.BOT_COMMANDS() or [])
+            elif isinstance(module.BOT_COMMANDS, list):
+                plugin.bot_commands = list(module.BOT_COMMANDS)
+        elif hasattr(module, "get_commands"):
+            plugin.bot_commands = list(module.get_commands() or [])
+
+        if all(hasattr(module, attr) for attr in ("PREFIX", "VERSION", "NAME", "DESCRIPTION", "AUTHORS", "LINKS")):
+            plugin.meta = PluginMeta(
+                module.PREFIX,
+                module.VERSION,
+                module.NAME,
+                module.DESCRIPTION,
+                module.AUTHORS,
+                module.LINKS,
+            )
+
+        await _activate_plugin(plugin)
         logger.info(f"Плагин {Fore.LIGHTWHITE_EX}{plugin.meta.name} {Fore.WHITE}перезагружен")
         return True
     except Exception as e:
         logger.error(f"{Fore.LIGHTRED_EX}Ошибка при перезагрузке плагина {plugin_uuid}: {Fore.WHITE}{e}")
+
+        # Откат: вычищаем частично загруженные модули и возвращаем прежний снимок
+        for name in list(sys.modules.keys()):
+            if name == module_name or name.startswith(prefix):
+                sys.modules.pop(name, None)
+        sys.modules.update(module_snapshot)
+        importlib.invalidate_caches()
+
+        plugin.playerok_event_handlers = prev_handlers
+        plugin.telegram_bot_routers = prev_routers
+        plugin.bot_commands = prev_commands
+        plugin.meta = prev_meta
+
+        if prev_enabled:
+            try:
+                await _activate_plugin(plugin)
+                logger.info(f"{Fore.YELLOW}Откат выполнен: прежняя версия плагина {plugin.meta.name} снова активна")
+            except Exception as rollback_err:
+                logger.error(
+                    f"{Fore.LIGHTRED_EX}Не удалось восстановить плагин {plugin.meta.name} после отката: "
+                    f"{Fore.WHITE}{rollback_err}"
+                )
         return False
 
 

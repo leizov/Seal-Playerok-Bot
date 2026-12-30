@@ -1,5 +1,5 @@
 """
-Графики: меню перед рисованием (1–2 величины, период, ник аккаунта) и отправка картинки.
+Графики: меню перед рисованием (1–4 величины, период, ник аккаунта) и отправка картинки.
 Общая статистика — из дневного журнала, товар — из базы товаров.
 """
 import asyncio
@@ -93,6 +93,10 @@ def _totals(series: dict, keys: list[str]) -> str:
             parts.append(f"{name}: {int(sum(known))} шт")
         else:
             parts.append(f"{name}: {templ.stats_money(sum(known))} ₽")
+    if "count" not in keys:
+        known_cnt = [v for v in series["metrics"].get("count") or [] if v is not None]
+        if known_cnt:
+            parts.insert(0, f"Продажи: {int(sum(known_cnt))} шт")
     return " · ".join(parts)
 
 

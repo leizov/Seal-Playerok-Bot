@@ -22,6 +22,37 @@ router = Router()
 logger = logging.getLogger("seal.settings")
 
 
+@router.callback_query(F.data == "enter_api_key")
+async def callback_enter_api_key(callback: CallbackQuery, state: FSMContext):
+    from core.api_key_migration import seal_api_key_enter_prompt
+
+    await state.set_state(states.SettingsStates.waiting_for_api_key)
+    await throw_float_message(
+        state=state,
+        message=callback.message,
+        callback=callback,
+        text=templ.settings_account_float_text(seal_api_key_enter_prompt()),
+        reply_markup=templ.back_kb(calls.SettingsNavigation(to="account").pack()),
+    )
+
+
+@router.callback_query(F.data == "clear_api_key")
+async def callback_clear_api_key(callback: CallbackQuery, state: FSMContext):
+    await state.set_state(None)
+    sett.edit("config", lambda cfg: cfg["playerok"]["api"].__setitem__("api_key", ""))
+    logger.info("🗑 API-ключ Playerok удалён через Telegram")
+    await throw_float_message(
+        state=state,
+        message=callback.message,
+        callback=callback,
+        text=templ.settings_account_float_text(
+            "🗑 <b>API-ключ удалён из настроек.</b>\n\n"
+            "После переподключения бот вернётся к авторизации по cookies (если они заданы)."
+        ),
+        reply_markup=templ.back_kb(calls.SettingsNavigation(to="account").pack()),
+    )
+
+
 @router.callback_query(F.data == "enter_token")
 async def callback_enter_token(callback: CallbackQuery, state: FSMContext):
     await state.set_state(states.SettingsStates.waiting_for_token)
@@ -92,9 +123,7 @@ async def callback_user_agent_random_confirm(callback: CallbackQuery, state: FSM
             reply_markup=back,
         )
         return
-    config = sett.get("config")
-    config["playerok"]["api"]["user_agent"] = candidate
-    sett.set("config", config)
+    sett.edit("config", lambda cfg: cfg["playerok"]["api"].__setitem__("user_agent", candidate))
     logger.info("🎩 User-Agent заменён на случайный через Telegram")
     await throw_float_message(
         state=state,

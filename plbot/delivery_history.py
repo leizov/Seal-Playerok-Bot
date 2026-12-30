@@ -59,6 +59,8 @@ def add_record(
     good: str | None = None,
     message: str | None = None,
     remaining: int | None = None,
+    images: list[str] | None = None,
+    delivery_format: str | None = None,
 ) -> dict[str, Any] | None:
     """Добавляет запись в историю. Ошибки записи только логируются — выдача не должна падать."""
     with _lock:
@@ -79,6 +81,8 @@ def add_record(
                 "good": good,
                 "message": message,
                 "remaining": remaining,
+                "images": list(images) if images else [],
+                "delivery_format": delivery_format,
             }
             entries.insert(0, record)
             del entries[MAX_HISTORY_ENTRIES:]
@@ -86,6 +90,23 @@ def add_record(
             return record
         except Exception as e:
             logger.error("Не удалось сохранить запись истории выдач: %s", e)
+            return None
+
+
+def update_record(record_id: int, **updates: Any) -> dict[str, Any] | None:
+    """Атомарно обновляет поля существующей записи истории выдач по id."""
+    with _lock:
+        try:
+            entries = _read()
+            target_id = int(record_id)
+            for entry in entries:
+                if int(entry.get("id", 0) or 0) == target_id:
+                    entry.update(updates)
+                    _write(entries)
+                    return dict(entry)
+            return None
+        except Exception as e:
+            logger.error("Не удалось обновить запись истории выдач #%s: %s", record_id, e)
             return None
 
 

@@ -101,6 +101,25 @@ def format_deal_card_text(deal) -> str:
     if buyer_price is None:
         buyer_price = getattr(item, "price", None)
     revenue = getattr(tx, "value", None)
+    revenue_estimated = False
+    if revenue is None and item is not None:
+        try:
+            from plbot.deal_revenue import apply_fee_multiplier, extract_fee_multiplier
+            est = apply_fee_multiplier(buyer_price, extract_fee_multiplier(item))
+            if est is not None:
+                revenue = est
+                revenue_estimated = True
+        except Exception:
+            pass
+
+    revenue_line = f"{'~' if revenue_estimated else ''}{_fmt_money(revenue)} ₽"
+    try:
+        if buyer_price is not None and revenue is not None:
+            fee_rub = round(float(buyer_price) - float(revenue), 2)
+            if fee_rub > 0:
+                revenue_line += f" (комиссия {_fmt_money(fee_rub)} ₽)"
+    except Exception:
+        pass
 
     review_rating = int(getattr(review, "rating", 0) or 0) if review else 0
     review_rating = max(0, min(5, review_rating))
@@ -111,10 +130,19 @@ def format_deal_card_text(deal) -> str:
         f"📅 <b>Дата создания:</b> {_fmt_date(getattr(deal, 'created_at', None))}\n"
         f"👤 <b>Покупатель:</b> {_fmt_value(getattr(user, 'username', None))}"
     )
+    premium_cost = 0.0
+    try:
+        from plbot.deal_revenue import extract_deal_premium_cost
+        premium_cost = extract_deal_premium_cost(deal)
+    except Exception:
+        pass
+    premium_line = f"⭐ <b>Премиум:</b> {_fmt_money(premium_cost)} ₽\n" if premium_cost > 0 else ""
+
     item_section = (
         f"📝 <b>Название:</b> {_fmt_value(getattr(item, 'name', None))}\n"
         f"💳 <b>Цена для покупателя:</b> {_fmt_money(buyer_price)} ₽\n"
-        f"💰 <b>Наша выручка:</b> {_fmt_money(revenue)} ₽\n"
+        f"💰 <b>Наша выручка:</b> {revenue_line}\n"
+        f"{premium_line}"
         f"🎮 <b>Игра:</b> {_fmt_value(item_game)}\n"
         f"🗂 <b>Категория:</b> {_fmt_value(item_category)}"
     )
