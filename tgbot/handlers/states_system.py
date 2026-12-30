@@ -264,6 +264,16 @@ def _auth_ua_input_kb() -> InlineKeyboardMarkup:
     )
 
 
+def _auth_onboarding_choice_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🔑 Войти по API-ключу (рекомендуется)", callback_data=AUTH_ENTER_API_KEY_CB)],
+            [InlineKeyboardButton(text="🍪 Войти по cookies (до 31.01.2027)", callback_data=AUTH_ENTER_COOKIES_CB)],
+            [InlineKeyboardButton(text="⏱ Настрою позже", callback_data=AUTH_SETUP_LATER_CB)],
+        ]
+    )
+
+
 def _auth_api_key_onboarding_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -529,16 +539,16 @@ async def _reset_auth_flow_data(state: FSMContext, auth_mode: str | None = None)
 
 
 async def _start_playerok_onboarding(message: types.Message, state: FSMContext) -> None:
-    from core.api_key_migration import seal_api_key_enter_prompt
+    from core.api_key_migration import seal_onboarding_prompt
 
     _set_recovery_dialog_active(message.from_user.id, True)
-    await state.set_state(states.SystemStates.waiting_for_playerok_auth_api_key)
+    await state.set_state(None)
     await _reset_auth_flow_data(state, auth_mode="onboarding")
     await throw_float_message(
         state=state,
         message=message,
-        text=seal_api_key_enter_prompt(),
-        reply_markup=_auth_api_key_onboarding_kb(),
+        text=seal_onboarding_prompt(),
+        reply_markup=_auth_onboarding_choice_kb(),
     )
 
 

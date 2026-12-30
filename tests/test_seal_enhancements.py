@@ -118,7 +118,7 @@ class TestSealApiKeyMigration(unittest.TestCase):
         self.assertIn("31.01.2027", onboard_text)
         self.assertIn("API-ключ", onboard_text)
 
-    def test_new_user_onboarding_asks_for_api_key_first(self):
+    def test_new_user_onboarding_shows_api_key_choice_then_starts_dialog(self):
         import asyncio
         from tgbot.handlers import states_system as ss
         from tgbot import states
@@ -127,15 +127,17 @@ class TestSealApiKeyMigration(unittest.TestCase):
         fake_msg.from_user = pytypes.SimpleNamespace(id=12345)
         fake_state = MagicMock()
         captured = {}
+        state_data = {}
 
         async def _set_state(st):
             captured["state"] = st
 
         async def _get_data():
-            return {}
+            return dict(state_data)
 
         async def _set_data(d):
-            captured["data"] = d
+            state_data.clear()
+            state_data.update(d)
 
         async def _throw(**kwargs):
             captured["throw"] = kwargs
@@ -144,12 +146,99 @@ class TestSealApiKeyMigration(unittest.TestCase):
         fake_state.get_data = _get_data
         fake_state.set_data = _set_data
 
+        # 1. Сначала экран выбора с кнопкой «Войти по API-ключу (рекомендуется)»
+        buttons_created = []
         with patch.object(ss, "_set_recovery_dialog_active"), \
+             patch.object(ss, "InlineKeyboardButton", side_effect=lambda **kw: buttons_created.append(kw) or kw), \
+             patch.object(ss, "InlineKeyboardMarkup", side_effect=lambda **kw: kw), \
              patch.object(ss, "throw_float_message", side_effect=_throw):
             asyncio.run(ss._start_playerok_onboarding(fake_msg, fake_state))
 
+        self.assertIsNone(captured["state"])
+        self.assertIn("Playerok пока не подключён", captured["throw"]["text"])
+        self.assertEqual(buttons_created[0]["callback_data"], ss.AUTH_ENTER_API_KEY_CB)
+        self.assertIn("API-ключу", buttons_created[0]["text"])
+        self.assertEqual(buttons_created[1]["callback_data"], ss.AUTH_ENTER_COOKIES_CB)
+
+        # 2. После нажатия кнопки начинается диалог с запросом API-ключа
+        fake_cb = MagicMock()
+        fake_cb.from_user = pytypes.SimpleNamespace(id=12345)
+        fake_cb.message = fake_msg
+        with patch.object(ss, "_set_recovery_dialog_active"), \
+             patch.object(ss, "throw_float_message", side_effect=_throw):
+            asyncio.run(ss.callback_auth_enter_api_key(fake_cb, fake_state))
+
         self.assertIs(captured["state"], states.SystemStates.waiting_for_playerok_auth_api_key)
         self.assertIn("plk_", captured["throw"]["text"])
+
+
+class TestUserManagementAddByIdAndOwnerProtection(unittest.TestCase):
+    def test_owner_prefix_keyboard_and_kick_permissions(self):
+        from tgbot.templates import settings_users as su
+        from tgbot.callback_handlers import user_management as um
+
+        fake_cfg = {
+            "telegram": {
+                "bot": {
+                    "password_auth_enabled": True,
+                    "signed_users": [100, 200, 300],
+                }
+            }
+        }
+
+        def _fake_edit(_name, mutator):
+            mutator(fake_cfg)
+            return fake_cfg
+
+        with patch.object(su.sett, "get", side_effect=lambda _k: fake_cfg), \
+             patch.object(um.sett, "edit", side_effect=_fake_edit):
+            # 1. Текст: у первого пользователя префикс (Владелец), у остальных нет
+            txt = su.settings_users_text()
+            self.assertIn("👑 (Владелец) <code>100</code>", txt)
+            self.assertIn("👤 <code>200</code>", txt)
+            self.assertNotIn("(Владелец) <code>200</code>", txt)
+
+            # 2. Клавиатура: есть кнопка добавления по ID, нет кнопки удаления владельца (100), есть 200 и 300
+            kb_callbacks = []
+            with patch.object(su, "InlineKeyboardButton", side_effect=lambda **kw: kb_callbacks.append(kw["callback_data"]) or kw):
+                su.settings_users_kb()
+            self.assertIn("add_user_by_id", kb_callbacks)
+            self.assertNotIn("remove_user:100", kb_callbacks)
+            self.assertIn("remove_user:200", kb_callbacks)
+            self.assertIn("remove_user:300", kb_callbacks)
+
+            # 3. Добавление по ID: валидация, дубликаты, владелец остаётся первым
+            self.assertEqual(um.parse_user_ids_input("400, 500\n400"), [400, 500])
+            with self.assertRaises(ValueError):
+                um.parse_user_ids_input("@username")
+            with self.assertRaises(ValueError):
+                um.parse_user_ids_input("-123")
+            with self.assertRaises(ValueError):
+                um.parse_user_ids_input("")
+
+            added, already = um.add_signed_users([200, 400, 500])
+            self.assertEqual(added, [400, 500])
+            self.assertEqual(already, [200])
+            self.assertEqual(fake_cfg["telegram"]["bot"]["signed_users"], [100, 200, 300, 400, 500])
+            self.assertEqual(su.get_owner_user_id(fake_cfg), 100)
+
+            # 4. Подключённый пользователь (200) НЕ может кикнуть владельца (100)
+            with self.assertRaises(ValueError) as ctx_owner:
+                um.remove_signed_user(100, actor_id=200)
+            self.assertIn("владельца", str(ctx_owner.exception).lower())
+
+            # 5. Пользователь НЕ может кикнуть самого себя
+            with self.assertRaises(ValueError) as ctx_self:
+                um.remove_signed_user(200, actor_id=200)
+            self.assertIn("самого себя", str(ctx_self.exception).lower())
+
+            # 6. Подключённый пользователь (200) МОЖЕТ кикнуть другого подключённого (300)
+            um.remove_signed_user(300, actor_id=200)
+            self.assertEqual(fake_cfg["telegram"]["bot"]["signed_users"], [100, 200, 400, 500])
+
+            # 7. Владелец (100) МОЖЕТ кикнуть подключённого пользователя (200)
+            um.remove_signed_user(200, actor_id=100)
+            self.assertEqual(fake_cfg["telegram"]["bot"]["signed_users"], [100, 400, 500])
 
 
 class TestOneClickDeliveryRetry(unittest.TestCase):

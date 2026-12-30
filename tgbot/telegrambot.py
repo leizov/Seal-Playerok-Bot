@@ -802,8 +802,8 @@ class TelegramBot:
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
                 [InlineKeyboardButton(text="🔑 Войти по API-ключу (рекомендуется)", callback_data="playerok_auth_enter_api_key")],
-                [InlineKeyboardButton(text="📥 Войти по cookies", callback_data="playerok_recovery_open")],
-                [InlineKeyboardButton(text="❌ Отмена", callback_data="playerok_recovery_cancel")],
+                [InlineKeyboardButton(text="🍪 Войти по cookies (до 31.01.2027)", callback_data="playerok_auth_enter_cookies")],
+                [InlineKeyboardButton(text="⏱ Настрою позже", callback_data="playerok_auth_setup_later")],
             ]
         )
         text = seal_onboarding_prompt()

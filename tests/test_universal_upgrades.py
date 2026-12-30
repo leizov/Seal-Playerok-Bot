@@ -128,7 +128,23 @@ def _install_missing_third_party_stubs() -> None:
         except ImportError:
             aiogram = pytypes.ModuleType("aiogram")
             aiogram.F = MagicMock()
-            aiogram.Router = MagicMock
+            class _Router:
+                def __init__(self, *_a, **_kw):
+                    pass
+
+                def include_router(self, *_a, **_kw):
+                    return self
+
+                def include_routers(self, *_a, **_kw):
+                    return self
+
+                def callback_query(self, *_a, **_kw):
+                    return lambda fn: fn
+
+                def message(self, *_a, **_kw):
+                    return lambda fn: fn
+
+            aiogram.Router = _Router
             aiogram.Bot = MagicMock
             aiogram.Dispatcher = MagicMock
             aiogram.BaseMiddleware = object
