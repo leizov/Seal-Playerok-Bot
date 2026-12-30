@@ -1464,5 +1464,108 @@ class TestConfigBackupZipAndDualExport(unittest.TestCase):
                         os.remove(pending_zip)
 
 
+class TestUpdaterBotImagesAndStartBannerAutoHeal(unittest.TestCase):
+    def test_updater_updates_bot_images_while_preserving_user_dirs_and_custom_images(self):
+        import io
+        import zipfile
+        from pathlib import Path
+        import updater
+
+        self.assertNotIn("bot_images", updater.KEEP)
+        self.assertIn("storage", updater.KEEP)
+        self.assertIn("bot_settings", updater.KEEP)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bot_images" / "start_images").mkdir(parents=True)
+            (root / "bot_settings").mkdir(parents=True)
+            (root / "storage" / "plugins" / "gift").mkdir(parents=True)
+
+            # Пользовательские данные и кастомная картинка не должны пострадать
+            (root / "bot_settings" / "config.json").write_text('{"keep": true}', encoding="utf-8")
+            (root / "storage" / "plugins" / "gift" / "db.json").write_text('{"ok": 1}', encoding="utf-8")
+            (root / "bot_images" / "start_images" / "custom_user_banner.png").write_bytes(b"\x89PNG\r\n\x1a\ncustom")
+
+            fake_png = b"\x89PNG\r\n\x1a\nnewyear2027"
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("Seal-1.3.5/bot.py", "# bot\n")
+                zf.writestr("Seal-1.3.5/__init__.py", 'VERSION = "1.3.5"\n')
+                zf.writestr("Seal-1.3.5/bot_images/start_images/нг_2027.png", fake_png)
+                zf.writestr("Seal-1.3.5/bot_settings/config.json", '{"overwrite": true}')
+                zf.writestr("Seal-1.3.5/storage/plugins/gift/db.json", '{"overwrite": true}')
+
+            ok = updater.install_update({"tag_name": "1.3.5"}, buf.getvalue(), root_dir=str(root))
+            self.assertTrue(ok)
+            self.assertEqual((root / "bot_images" / "start_images" / "нг_2027.png").read_bytes(), fake_png)
+            self.assertTrue((root / "bot_images" / "start_images" / "custom_user_banner.png").exists())
+            self.assertEqual((root / "bot_settings" / "config.json").read_text(encoding="utf-8"), '{"keep": true}')
+            self.assertEqual((root / "storage" / "plugins" / "gift" / "db.json").read_text(encoding="utf-8"), '{"ok": 1}')
+
+    def test_start_banner_auto_download_and_offline_fallback(self):
+        import asyncio
+        from pathlib import Path
+        from tgbot.handlers import commands as cmd_mod
+
+        valid_png = b"\x89PNG\r\n\x1a\n" + b"0" * 64
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            start_dir = root / "bot_images" / "start_images"
+            start_dir.mkdir(parents=True)
+            fallback_banner = start_dir / "хелуин тюлень.png"
+            fallback_banner.write_bytes(valid_png)
+            target_banner = start_dir / "нг_2027.png"
+
+            cmd_mod._START_BANNER_DOWNLOAD_FAILED_AT.clear()
+            requested_urls: list[str] = []
+
+            def _fake_get_ok(url, timeout=None):
+                requested_urls.append(url)
+                # Первая ссылка (по тегу) возвращает 404, вторая (main) отдаёт валидный PNG
+                if "/main/" not in url:
+                    return pytypes.SimpleNamespace(status_code=404, content=b"<html>404</html>")
+                return pytypes.SimpleNamespace(status_code=200, content=valid_png)
+
+            with patch.object(cmd_mod.paths, "ROOT_DIR", str(root)), \
+                 patch.object(cmd_mod.paths, "START_IMAGES_DIR", str(start_dir)), \
+                 patch.object(cmd_mod.paths, "START_BANNER_IMAGE_FILE", str(target_banner)), \
+                 patch.object(cmd_mod.requests, "get", side_effect=_fake_get_ok):
+                resolved = asyncio.run(cmd_mod._ensure_start_banner_image_path())
+                self.assertEqual(resolved, str(target_banner))
+                self.assertTrue(target_banner.is_file())
+                self.assertEqual(target_banner.read_bytes(), valid_png)
+                # Кириллица должна быть URL-encoded
+                self.assertTrue(any("%D0%BD%D0%B3_2027.png" in u for u in requested_urls))
+
+                # Повторный вызов не ходит в сеть, файл уже локально
+                prev_calls = len(requested_urls)
+                resolved_again = asyncio.run(cmd_mod._ensure_start_banner_image_path())
+                self.assertEqual(resolved_again, str(target_banner))
+                self.assertEqual(len(requested_urls), prev_calls)
+
+            # Случай 2: сеть недоступна / сервер отдаёт HTML -> не сохраняем битый файл и откатываемся на существующий баннер
+            target_banner.unlink()
+            cmd_mod._START_BANNER_DOWNLOAD_FAILED_AT.clear()
+            fail_calls = []
+
+            def _fake_get_bad(url, timeout=None):
+                fail_calls.append(url)
+                return pytypes.SimpleNamespace(status_code=200, content=b"<html>not an image</html>")
+
+            with patch.object(cmd_mod.paths, "ROOT_DIR", str(root)), \
+                 patch.object(cmd_mod.paths, "START_IMAGES_DIR", str(start_dir)), \
+                 patch.object(cmd_mod.paths, "START_BANNER_IMAGE_FILE", str(target_banner)), \
+                 patch.object(cmd_mod.requests, "get", side_effect=_fake_get_bad):
+                resolved_fb = asyncio.run(cmd_mod._ensure_start_banner_image_path())
+                self.assertFalse(target_banner.exists())
+                self.assertEqual(resolved_fb, str(fallback_banner))
+                # Повторный вызов в пределах cooldown не долбит GitHub снова
+                calls_after_first = len(fail_calls)
+                resolved_fb2 = asyncio.run(cmd_mod._ensure_start_banner_image_path())
+                self.assertEqual(resolved_fb2, str(fallback_banner))
+                self.assertEqual(len(fail_calls), calls_after_first)
+
+
 if __name__ == "__main__":
     unittest.main()

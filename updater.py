@@ -32,11 +32,13 @@ UPDATE_DIR = ".temp_update"
 BACKUP_DIR = ".update_backup"
 
 # Пользовательские данные и служебные папки обновление никогда не перезаписывает и не удаляет
+# (bot_images — системные ассеты репозитория: стартовые баннеры, шрифты, аватарки;
+# пользовательские картинки чатов хранятся в bot_settings/chat_images/)
 KEEP = {
     "bot_settings",
     "bot_data",
-    "bot_images",
     "plugins",
+    "storage",
     "logs",
     ".git",
     ".private.git",

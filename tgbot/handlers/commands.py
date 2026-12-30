@@ -8,20 +8,23 @@ import platform
 import shutil
 import socket
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime
+from urllib.parse import quote
+import requests
 from aiogram import types, Router, Bot, F
 from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import FSInputFile
 
-from __init__ import SKIP_UPDATES
+from __init__ import SKIP_UPDATES, VERSION
 import paths
 from core.config_backup import TELEGRAM_BOT_DOWNLOAD_LIMIT, export_backup_files, format_backup_summary
 from settings import Settings as sett
 from core.utils import restart as app_restart
-from updater import get_update_status, install_release_update
+from updater import REPO, get_update_status, install_release_update
 
 from .. import templates as templ
 from ..helpful import throw_float_message, do_auth
@@ -43,8 +46,113 @@ _START_BANNER_IMAGE_CANDIDATES = (
     "start_banner.jpeg",
     "start_banner.webp",
 )
+_START_BANNER_IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp")
+_START_BANNER_MAX_DOWNLOAD_BYTES = 15 * 1024 * 1024
+_START_BANNER_DOWNLOAD_RETRY_COOLDOWN = 600.0
+_START_BANNER_DOWNLOAD_FAILED_AT: dict[str, float] = {}
+_START_BANNER_DOWNLOAD_LOCK = threading.Lock()
 _START_BANNER_FILE_ID_CACHE_FILE = os.path.join(paths.BOT_DATA_DIR, "start_banner_file_id_cache.json")
 _START_BANNER_FILE_ID_CACHE: dict[str, str] | None = None
+
+
+def _is_valid_image_bytes(data: bytes) -> bool:
+    if not data or len(data) < 12:
+        return False
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return True
+    if data.startswith(b"\xff\xd8\xff"):
+        return True
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return True
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return True
+    return False
+
+
+def _download_missing_start_banner_sync(target_path: str) -> bool:
+    """
+    Однократно докачивает отсутствующий стартовый баннер из репозитория GitHub.
+    Нужно, в частности, при переходе с версий, где апдейтер пропускал папку bot_images/.
+    """
+    target_abs = os.path.abspath(target_path)
+    if os.path.isfile(target_abs):
+        return True
+
+    with _START_BANNER_DOWNLOAD_LOCK:
+        if os.path.isfile(target_abs):
+            return True
+
+        now = time.monotonic()
+        last_failed = _START_BANNER_DOWNLOAD_FAILED_AT.get(target_abs)
+        if last_failed is not None and (now - last_failed) < _START_BANNER_DOWNLOAD_RETRY_COOLDOWN:
+            return False
+
+        root_abs = os.path.abspath(paths.ROOT_DIR)
+        try:
+            if os.path.commonpath([root_abs, target_abs]) != root_abs:
+                return False
+        except ValueError:
+            return False
+
+        rel_posix = os.path.relpath(target_abs, root_abs).replace("\\", "/")
+        quoted_rel = quote(rel_posix, safe="/")
+
+        candidate_urls: list[str] = []
+        version_ref = str(VERSION or "").strip()
+        if version_ref:
+            candidate_urls.append(
+                f"https://raw.githubusercontent.com/{REPO}/{quote(version_ref, safe='')}/{quoted_rel}"
+            )
+        candidate_urls.append(f"https://raw.githubusercontent.com/{REPO}/main/{quoted_rel}")
+
+        last_error: str | None = None
+        for url in candidate_urls:
+            try:
+                resp = requests.get(url, timeout=(5, 15))
+                if resp.status_code != 200:
+                    last_error = f"HTTP {resp.status_code}"
+                    continue
+                content = resp.content or b""
+                if len(content) > _START_BANNER_MAX_DOWNLOAD_BYTES:
+                    last_error = f"too large ({len(content)} bytes)"
+                    continue
+                if not _is_valid_image_bytes(content):
+                    last_error = "invalid image payload"
+                    continue
+
+                target_dir = os.path.dirname(target_abs)
+                os.makedirs(target_dir, exist_ok=True)
+                fd, tmp_path = tempfile.mkstemp(prefix=".start_banner_", dir=target_dir)
+                try:
+                    with os.fdopen(fd, "wb") as f:
+                        f.write(content)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    os.replace(tmp_path, target_abs)
+                finally:
+                    if os.path.exists(tmp_path):
+                        try:
+                            os.remove(tmp_path)
+                        except OSError:
+                            pass
+
+                _START_BANNER_DOWNLOAD_FAILED_AT.pop(target_abs, None)
+                logger.info(
+                    "Стартовый баннер %s отсутствовал локально и был докачан из репозитория.",
+                    os.path.basename(target_abs),
+                )
+                return True
+            except Exception as e:
+                last_error = str(e)
+                continue
+
+        _START_BANNER_DOWNLOAD_FAILED_AT[target_abs] = time.monotonic()
+        logger.warning(
+            "Не удалось докачать отсутствующий стартовый баннер %s: %s",
+            os.path.basename(target_abs),
+            last_error or "unknown error",
+        )
+        return False
 
 
 def _resolve_start_banner_image_path() -> str | None:
@@ -67,7 +175,33 @@ def _resolve_start_banner_image_path() -> str | None:
     for candidate_path in candidates:
         if os.path.isfile(candidate_path):
             return candidate_path
+
+    # Фолбэк: если нужный баннер не найден (например, нет доступа к GitHub),
+    # берём любое существующее изображение из папки start_images, чтобы /start не остался без картинки.
+    try:
+        fallback_files = [
+            os.path.join(start_images_dir, name)
+            for name in os.listdir(start_images_dir)
+            if not name.startswith(".")
+            and name.lower().endswith(_START_BANNER_IMAGE_EXTENSIONS)
+            and os.path.isfile(os.path.join(start_images_dir, name))
+        ]
+        if fallback_files:
+            fallback_files.sort(key=lambda p: (os.path.getmtime(p), p), reverse=True)
+            return fallback_files[0]
+    except Exception as e:
+        logger.debug("Не удалось подобрать резервный стартовый баннер: %s", e)
     return None
+
+
+async def _ensure_start_banner_image_path() -> str | None:
+    preferred = getattr(paths, "START_BANNER_IMAGE_FILE", None)
+    if isinstance(preferred, str) and preferred and not os.path.isfile(preferred):
+        try:
+            await asyncio.to_thread(_download_missing_start_banner_sync, preferred)
+        except Exception as e:
+            logger.debug("Ошибка автодокачки стартового баннера: %s", e)
+    return _resolve_start_banner_image_path()
 
 
 def _calc_file_sha256(file_path: str) -> str | None:
@@ -176,7 +310,7 @@ async def warmup_start_banner_file_id_cache(bot: Bot, signed_user_ids: list[int]
     Прогревает кэш file_id стартового баннера при запуске бота.
     Возвращает True, если кэш уже был готов или успешно прогрет.
     """
-    start_banner_path = _resolve_start_banner_image_path()
+    start_banner_path = await _ensure_start_banner_image_path()
     if not start_banner_path:
         return False
 
@@ -638,7 +772,7 @@ async def handler_start(message: types.Message, state: FSMContext):
     if message.from_user.id not in config["telegram"]["bot"]["signed_users"]:
         return await do_auth(message, state)
 
-    start_banner_path = _resolve_start_banner_image_path()
+    start_banner_path = await _ensure_start_banner_image_path()
     try:
         if start_banner_path:
             signature, cached_file_id = _get_cached_start_banner_file_id(start_banner_path)
